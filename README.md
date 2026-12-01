@@ -35,14 +35,13 @@ Invalid output leaves the ConfigMap unchanged. No automatic ConfigMap creation
 or destructive schema repair is performed.
 
 Optional `source`/`source_id` fields identify owned node/collector
-records. Owned collectors require an explicit nonempty selection until
-membership history exists. Once it exists, an empty selection may be activated
-to stop collection. Owned collectors cannot select unowned or
-differently owned nodes. Fresh tables include these fields; existing
-installations require an operator-reviewed metadata schema upgrade before
-these APIs can use them. No migration is performed by this change. These fields
-alone are not authorization. CDS synchronization and deployment/image wiring
-remain unfinished.
+records. Owned collectors require explicit nonempty node selection, either
+through selectors or active memberships, and cannot select unowned or
+differently owned nodes. Fresh tables include these fields. Write paths add
+missing ownership columns to existing collector configuration and node tables.
+Reads require the columns to be present; no destructive schema repair is
+performed. These ownership labels are not authorization. CDS synchronization
+and deployment/image wiring remain unfinished.
 
 ## Resource-configuration device memberships
 
@@ -68,6 +67,10 @@ development ClickHouse initialization SQL. No transaction or concurrent-writer
 guarantee is provided. These routes have the same trusted-network deployment
 boundary as the existing admin API; this code does not add authentication, and
 the deployed ingress/network policy has not been verified.
+
+Node, collector configuration, and membership reads require their tables and
+ownership columns to exist. Reads do not create or migrate schema; provision
+or upgrade it before using preview. Write paths retain on-demand schema setup.
 
 Offline validation: `CLICKHOUSE_DB=metranova uv run --python 3.14 pytest -q`.
 Existing storage fixtures assume that database name; all storage and Kubernetes
