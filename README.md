@@ -186,11 +186,6 @@ To start the supporting services manually from a terminal outside the container:
 docker compose -f .devcontainer/docker-compose.yml up -d
 ```
 
-For the optional config-gen integration and simulated CDS inventory, see
-[config-gen development](.devcontainer/config-gen/README.md). The regular
-devcontainer does not require a config-gen checkout. For local collector
-publication, the config-gen devcontainer uses its own shared Telegraf volume.
-
 ### Accessing services
 
 | Service          | URL                   | Credentials                  |
