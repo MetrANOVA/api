@@ -86,8 +86,6 @@ class NodeService:
 
     async def get_nodes(self) -> list[Node]:
         """Return the latest record for every stored node."""
-        await self.storage.ensure_nodes_table()
-
         table_name = self.storage._qualified_table_name(TABLE)
         result = await self.storage.client.query(
             f"SELECT {', '.join(COLUMNS)} FROM {table_name}"
@@ -103,8 +101,6 @@ class NodeService:
         Raises:
             LookupError: no node is stored under that id.
         """
-        await self.storage.ensure_nodes_table()
-
         table_name = self.storage._qualified_table_name(TABLE)
         result = await self.storage.client.query(
             f"SELECT {', '.join(COLUMNS)} FROM {table_name}"

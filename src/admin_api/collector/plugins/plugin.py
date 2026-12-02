@@ -47,6 +47,10 @@ class DataSourcePlugin(ABC):
         """
         ...
 
+    async def validate_candidate(self, config_text: str, config_id: str) -> bool:
+        """Validate a candidate for a specific resource configuration."""
+        return await self.validate_config(config_text)
+
     def validate_access(self, node_id: str, datasource: ResourceConfiguration) -> bool:
         """Optional: probe device connectivity before adding a Collection.
         Called by the CCE API when validate_access=True is requested.

@@ -1,0 +1,32 @@
+{
+  "name": "MetrANOVA API + config-gen",
+  "dockerComposeFile": ["../docker-compose.yml", "docker-compose.yml"],
+  "service": "api",
+  "workspaceFolder": "/app",
+  "forwardPorts": [8123, 9092, 8000],
+  "features": {
+    "ghcr.io/devcontainers/features/copilot-cli:1": {}
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "ms-python.black-formatter",
+        "ms-python.vscode-pylance",
+        "anthropic.claude-code"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/app/.venv/bin/python",
+        "editor.formatOnSave": true,
+        "[python]": {
+          "editor.defaultFormatter": "ms-python.black-formatter"
+        },
+        "black-formatter.interpreter": ["/app/.venv/bin/python"]
+      }
+    }
+  },
+  "shutdownAction": "stopCompose",
+  "postCreateCommand": "pip install --upgrade pip && pip install uv && uv sync && sh .devcontainer/config-gen/setup-generator.sh && python .devcontainer/config-gen/vscode-extension/package.py /tmp/metranova-live-cds-0.1.4.vsix",
+  "postStartCommand": "sh .devcontainer/config-gen/start-api.sh",
+  "waitFor": "postStartCommand"
+}

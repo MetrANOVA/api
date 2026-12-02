@@ -1,0 +1,33 @@
+{
+  "name": "metranova-live-cds",
+  "displayName": "MetrANOVA Live CDS",
+  "description": "Prepare live CDS credentials inside the MetrANOVA devcontainer.",
+  "version": "0.1.4",
+  "publisher": "metranova-local",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "extensionKind": ["workspace"],
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [
+      {
+        "command": "metranovaLiveCds.configure",
+        "title": "MetrANOVA: Configure Live CDS"
+      },
+      {
+        "command": "metranovaLiveCds.forget",
+        "title": "MetrANOVA: Forget Live CDS Token"
+      },
+      {
+        "command": "metranovaLiveCds.preview",
+        "title": "MetrANOVA: Preview Live CDS Configuration"
+      },
+      {
+        "command": "metranovaLiveCds.test",
+        "title": "MetrANOVA: Test Live CDS Configuration"
+      }
+    ]
+  }
+}

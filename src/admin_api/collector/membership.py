@@ -32,6 +32,12 @@ def node_identity(node: Node) -> str:
     return normalize_device_identity(node.name if node.name.strip() else node.host)
 
 
+def _legacy_nodes(config: ResourceConfiguration, nodes: list[Node]) -> list[Node]:
+    if config.source and not config.node_selectors:
+        return []
+    return select_nodes(nodes, config.node_selectors)
+
+
 def _result_rows(result) -> list:
     if hasattr(result, "named_results"):
         return list(result.named_results())
@@ -49,7 +55,6 @@ class MembershipService:
         await self.storage.ensure_resource_configuration_memberships_table()
 
     async def _states(self, resource_config_id: str) -> dict[str, bool]:
-        await self._ensure_table()
         table = self.storage._qualified_table_name(TABLE)
         result = await self.client.query(
             f"SELECT device_identity, active FROM {table} "
@@ -75,13 +80,14 @@ class MembershipService:
     ) -> list[str]:
         states = await self._states(config.id)
         if not states:
-            identities = {node_identity(node) for node in select_nodes(nodes, config.node_selectors)}
+            identities = {node_identity(node) for node in _legacy_nodes(config, nodes)}
             return sorted(identities)
         return sorted(identity for identity, active in states.items() if active)
 
     async def add(
         self, config: ResourceConfiguration, nodes: list[Node], device_id: str,
     ) -> None:
+        await self._ensure_table()
         identity = normalize_device_identity(device_id)
         matches = [node for node in nodes if node_identity(node) == identity]
         if not matches:
@@ -93,7 +99,7 @@ class MembershipService:
         if not states:
             legacy_ids = {
                 node_identity(node)
-                for node in select_nodes(nodes, config.node_selectors)
+                for node in _legacy_nodes(config, nodes)
             }
             for legacy_id in sorted(legacy_ids):
                 await self._insert(config.id, legacy_id, True)
@@ -105,12 +111,13 @@ class MembershipService:
     async def remove(
         self, config: ResourceConfiguration, nodes: list[Node], device_id: str,
     ) -> None:
+        await self._ensure_table()
         identity = normalize_device_identity(device_id)
         states = await self._states(config.id)
         if not states:
             legacy_ids = {
                 node_identity(node)
-                for node in select_nodes(nodes, config.node_selectors)
+                for node in _legacy_nodes(config, nodes)
             }
             for legacy_id in sorted(legacy_ids):
                 await self._insert(config.id, legacy_id, legacy_id != identity)
@@ -135,7 +142,7 @@ class MembershipService:
     ) -> list[Node]:
         states = await self._states(config.id)
         if not states:
-            return select_nodes(nodes, config.node_selectors)
+            return _legacy_nodes(config, nodes)
 
         wanted = {identity for identity, active in states.items() if active}
         by_identity: dict[str, list[Node]] = {}

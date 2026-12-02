@@ -1,0 +1,50 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Config-gen: Install live CDS integration",
+      "type": "process",
+      "command": "sh",
+      "args": [
+        "${workspaceFolder}/.devcontainer/config-gen/install-extension.sh"
+      ],
+      "runOptions": {
+        "runOn": "folderOpen"
+      },
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated"
+      }
+    },
+    {
+      "label": "Config-gen: Prepare live CDS",
+      "type": "process",
+      "command": "sh",
+      "args": [
+        "${workspaceFolder}/.devcontainer/config-gen/live-cds.sh",
+        "--vscode-setup",
+        "${input:cdsItem}",
+        "${input:configGenDirectory}"
+      ],
+      "problemMatcher": [],
+      "presentation": {
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated"
+      }
+    }
+  ],
+  "inputs": [
+    {
+      "id": "cdsItem",
+      "type": "promptString",
+      "description": "1Password item link or op://vault/item reference"
+    },
+    {
+      "id": "configGenDirectory",
+      "type": "promptString",
+      "description": "Absolute path to the config-gen checkout"
+    }
+  ]
+}

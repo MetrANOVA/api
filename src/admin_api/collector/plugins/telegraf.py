@@ -2,9 +2,11 @@ import re
 import subprocess
 import asyncio
 import hashlib
+import os
+import stat
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import Any, Literal
 
 import tomli_w
 from kubernetes_asyncio.client import AppsV1Api, CoreV1Api
@@ -168,37 +170,92 @@ class TelegrafPlugin(DataSourcePlugin):
 class TelegrafVscode(TelegrafPlugin):
     plugin_id = "telegraf_vscode"
 
+    def __init__(
+        self, config_dir: Path | None = None,
+        config_gid: int | Literal["auto"] | None = None,
+    ):
+        self.config_dir = config_dir or Path(get_settings().telegraf_config_dir)
+        self.config_gid = config_gid if config_gid is not None else get_settings().telegraf_config_gid
+        self.validator = TelegrafValidator()
+
     async def validate_config(self, config_text: str) -> bool:
         """Validate the rendered configuration."""
-        return await TelegrafValidator().validate(config_text)
+        return await self.validator.validate(config_text)
 
     async def render_config(
         self, c: ResourceConfiguration, nodes: list[Node] | None = None
     ):
-        print("Rendering telegraf-vscode plugin")
-
+        self._safe_resource_type(c.resource_type)
         config = self.generate_telegraf_config(c, nodes)
-        config["outputs"] = {
-            "kafka": [
-                {
-                    "brokers": ["kafka:9092"],
-                    "topic": "metranova_snmp",
-                    "data_format": "json",
-                    "version": "3.0.0",
-                }
-            ],
-            "file": [{"files": ["stdout"], "data_format": "influx"}],
-        }
-        return tomli_w.dumps(config)
+        return tomli_w.dumps({"inputs": config["inputs"]}) if config["inputs"]["snmp"] else ""
 
-    async def publish_config(self, config_text: str, resource_type: str) -> None:
-        resource_type = self._safe_resource_type(resource_type)
-        with open(f"/etc/telegraf/telegraf.d/{resource_type}.conf", "w") as f:
-            f.write(config_text)
+    def _target(self, config_id: str) -> Path:
+        return self.config_dir / f"{self._safe_resource_type(config_id)}.conf"
 
-    def reload(self) -> None:
-        print("Reloading telegraf-vscode plugin")
-        return None
+    def _config_gid(self) -> int:
+        if self.config_gid is None:
+            raise TelegrafError("TELEGRAF_CONFIG_GID must be configured for local publication.")
+        if self.config_gid == "auto":
+            directory = self.config_dir.stat()
+            return directory.st_gid if directory.st_mode & stat.S_ISGID else os.getegid()
+        return self.config_gid
+
+    async def check_changed(self, config_text: str, config_id: str) -> bool:
+        target = self._target(config_id)
+        config_gid = self._config_gid()
+        if target.is_symlink():
+            raise TelegrafError("Telegraf configuration target must not be a symlink.")
+        if not target.exists():
+            return True
+        if not target.is_file():
+            raise TelegrafError("Telegraf configuration target must be a regular file.")
+        info = target.stat()
+        return (
+            info.st_gid != config_gid or info.st_mode & 0o777 != 0o640
+            or target.read_text() != config_text
+        )
+
+    def _assembled_config(self, config_text: str, config_id: str) -> str:
+        target = self._target(config_id)
+        fragments = {}
+        for path in self.config_dir.glob("*.conf"):
+            if path.is_symlink() or not path.is_file():
+                raise TelegrafError("Telegraf configuration fragments must be regular files.")
+            if path != target:
+                fragments[path.name] = path.read_text()
+        fragments[target.name] = config_text
+        return "\n".join(fragments[name] for name in sorted(fragments))
+
+    async def validate_candidate(self, config_text: str, config_id: str) -> bool:
+        return await self.validate_config(self._assembled_config(config_text, config_id))
+
+    async def publish_config(self, config_text: str, config_id: str) -> bool:
+        target = self._target(config_id)
+        changed = await self.check_changed(config_text, config_id)
+        if not await self.validate_candidate(config_text, config_id):
+            raise TelegrafError("Telegraf configuration validation failed.")
+        if not changed:
+            return False
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.config_dir, prefix=".metranova-", suffix=".tmp",
+                delete=False,
+            ) as temporary:
+                temporary_path = Path(temporary.name)
+                temporary.write(config_text)
+                temporary.flush()
+                if os.fstat(temporary.fileno()).st_gid != self._config_gid():
+                    raise TelegrafError(
+                        "Telegraf configuration file group does not match TELEGRAF_CONFIG_GID."
+                    )
+                os.fchmod(temporary.fileno(), 0o640)
+                os.fsync(temporary.fileno())
+            os.replace(temporary_path, target)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+        return True
 
 
 class TelegrafKube(TelegrafPlugin):
@@ -222,7 +279,7 @@ class TelegrafKube(TelegrafPlugin):
         """Render the TOML configuration for a single resource."""
         self._safe_resource_type(c.resource_type)
         config = self.generate_telegraf_config(c, nodes)
-        return tomli_w.dumps({"inputs": config["inputs"]})
+        return tomli_w.dumps({"inputs": config["inputs"]}) if config["inputs"]["snmp"] else ""
 
     async def validate_config(self, config_text: str) -> bool:
         """Validate the rendered configuration."""
@@ -242,6 +299,18 @@ class TelegrafKube(TelegrafPlugin):
         cm = await self._current()
         return (cm.data or {}).get(f"{config_id}.conf") != config_text
 
+    def _assembled_config(self, config_text: str, config_id: str, cm) -> str:
+        config_id = self._safe_resource_type(config_id)
+        data = dict(cm.data or {})
+        data[f"{config_id}.conf"] = config_text
+        if not all(key.endswith(".conf") for key in data):
+            raise TelegrafError("Telegraf ConfigMap contains unsupported entries.")
+        return "\n".join(data[key] for key in sorted(data))
+
+    async def validate_candidate(self, config_text: str, config_id: str) -> bool:
+        cm = await self._current()
+        return await self.validate_config(self._assembled_config(config_text, config_id, cm))
+
     async def publish_config(self, config_text: str, config_id: str) -> bool:
         """Validate the complete candidate, then publish and request activation."""
         config_id = self._safe_resource_type(config_id)
@@ -249,10 +318,8 @@ class TelegrafKube(TelegrafPlugin):
         cm = await self._current()
         data = dict(cm.data or {})
         changed = data.get(f"{config_id}.conf") != config_text
+        assembled = self._assembled_config(config_text, config_id, cm)
         data[f"{config_id}.conf"] = config_text
-        if not all(key.endswith(".conf") for key in data):
-            raise TelegrafError("Telegraf ConfigMap contains unsupported entries.")
-        assembled = "\n".join(data[key] for key in sorted(data))
         if not await self.validate_config(assembled):
             raise TelegrafError("Telegraf configuration validation failed.")
         digest = hashlib.sha256(assembled.encode()).hexdigest()

@@ -1,0 +1,58 @@
+services:
+  api:
+    environment:
+      METRANOVA_CONFIG_GEN_DEVCONTAINER: "1"
+      TELEGRAF_CONFIG_GID: "1000"
+    depends_on:
+      config-gen-telegraf-init:
+        condition: service_completed_successfully
+    volumes:
+      - config_gen_telegraf:/etc/telegraf/telegraf.d
+      - type: bind
+        source: ${CONFIG_GEN_DIR:-./config-gen}
+        target: /opt/metranova-config-gen
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CDS_CREDENTIALS_FILE:-/dev/null}
+        target: /tmp/metranova-cds-credentials.xml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CDS_CONFIG_FILE:-/dev/null}
+        target: /tmp/metranova-live-cds.toml
+        read_only: true
+        bind:
+          create_host_path: false
+
+  telegraf:
+    group_add: !override
+      - "1000"
+    depends_on:
+      config-gen-telegraf-init:
+        condition: service_completed_successfully
+    volumes:
+      - config_gen_telegraf:/etc/telegraf/telegraf.d
+
+  pipeline:
+    build:
+      context: https://github.com/MetrANOVA/pipeline.git#e019096d73997001f4380336b3a5ef49d4115097
+      dockerfile: Dockerfile
+
+  config-gen-telegraf-init:
+    image: python:3.14-slim
+    user: "0:0"
+    command: ["sh", "-ec", "chown 1000:1000 /config && chmod 2770 /config"]
+    volumes:
+      - config_gen_telegraf:/config
+
+  cds-simulator:
+    image: python:3.14-slim
+    command: ["python", "/simulator/cds.py"]
+    volumes:
+      - ./config-gen/cds_simulator.py:/simulator/cds.py:ro
+
+volumes:
+  config_gen_telegraf:

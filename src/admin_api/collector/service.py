@@ -217,8 +217,6 @@ class CollectorService:
         self, collector_plugin: str | None = None
     ) -> list[ResourceConfiguration]:
         """Return the latest snapshot of every stored configuration."""
-        await self.storage.ensure_resource_configuration_table()
-
         table_name = self.storage._qualified_table_name(TABLE)
         select = f"SELECT {', '.join(COLUMNS)} FROM {table_name}"
 
@@ -245,8 +243,6 @@ class CollectorService:
         Raises:
             LookupError: no configuration is stored under that id.
         """
-        await self.storage.ensure_resource_configuration_table()
-
         table_name = self.storage._qualified_table_name(TABLE)
         result = await self.storage.client.query(
             f"SELECT {', '.join(COLUMNS)} FROM {table_name}"
@@ -392,6 +388,8 @@ class CollectorService:
     async def add_resource_config_device(
         self, config_id: str, device_id: str,
     ) -> list[str]:
+        await self.storage.ensure_resource_configuration_table()
+        await self.storage.ensure_nodes_table()
         config = await self.get_resource_configuration_by_id(config_id)
         nodes = await NodeService(self.storage).get_nodes()
         membership = MembershipService(self.storage)
@@ -401,6 +399,8 @@ class CollectorService:
     async def remove_resource_config_device(
         self, config_id: str, device_id: str,
     ) -> list[str]:
+        await self.storage.ensure_resource_configuration_table()
+        await self.storage.ensure_nodes_table()
         config = await self.get_resource_configuration_by_id(config_id)
         nodes = await NodeService(self.storage).get_nodes()
         membership = MembershipService(self.storage)
@@ -421,7 +421,7 @@ class CollectorService:
         nodes = await self._selected_nodes(config)
         await self._check_owned_selection(config, nodes)
         rendered = await plugin.render_config(config, nodes)
-        if not await plugin.validate_config(rendered):
+        if not await plugin.validate_candidate(rendered, config.id):
             raise ValueError("Configuration validation failed")
         if not hasattr(plugin, "check_changed"):
             raise ValueError("Collector plugin does not support read-only change inspection")
@@ -437,11 +437,13 @@ class CollectorService:
     async def _check_owned_selection(
         self, config: ResourceConfiguration, nodes,
     ) -> None:
+        membership_managed = await MembershipService(self.storage).has_history(
+            config.id,
+        )
+        if not nodes and not membership_managed:
+            raise ValueError("Configuration requires explicit, nonempty node selection")
         if config.source:
-            membership_managed = await MembershipService(self.storage).has_history(
-                config.id,
-            )
-            if (not config.node_selectors and not membership_managed) or not nodes:
+            if not membership_managed and (not config.node_selectors or not nodes):
                 raise ValueError("Owned configuration requires explicit, nonempty node selection")
             if any(node.source != config.source for node in nodes):
                 raise ValueError("Ownership collision in selected nodes")
@@ -451,6 +453,9 @@ class CollectorService:
 
         Returns an apply response indicating if it was published and reloaded.
         """
+        await self.storage.ensure_resource_configuration_table()
+        await self.storage.ensure_nodes_table()
+        await self.storage.ensure_resource_configuration_memberships_table()
         config = await self.get_resource_configuration_by_id(config_id)
         plugin = self.plugins.get(config.collector_plugin)
         if plugin is None:

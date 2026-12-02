@@ -35,8 +35,9 @@ Invalid output leaves the ConfigMap unchanged. No automatic ConfigMap creation
 or destructive schema repair is performed.
 
 Optional `source`/`source_id` fields identify owned node/collector
-records. Owned collectors require explicit nonempty node selection, either
-through selectors or active memberships, and cannot select unowned or
+records. Owned collectors require an explicit nonempty selection until
+membership history exists. Once it exists, an empty selection may be activated
+to stop collection. Owned collectors cannot select unowned or
 differently owned nodes. Fresh tables include these fields; existing
 installations require an operator-reviewed metadata schema upgrade before
 these APIs can use them. No migration is performed by this change. These fields
@@ -184,6 +185,11 @@ To start the supporting services manually from a terminal outside the container:
 ```bash
 docker compose -f .devcontainer/docker-compose.yml up -d
 ```
+
+For the optional config-gen integration and simulated CDS inventory, see
+[config-gen development](.devcontainer/config-gen/README.md). The regular
+devcontainer does not require a config-gen checkout. For local collector
+publication, the config-gen devcontainer uses its own shared Telegraf volume.
 
 ### Accessing services
 

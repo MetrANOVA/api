@@ -1,5 +1,7 @@
 import asyncio
+import os
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +9,8 @@ from fastapi.testclient import TestClient
 from admin_api.app import app
 from admin_api.collector.membership import MembershipService
 from admin_api.collector.model import ResourceConfiguration, Selector
+from admin_api.collector.plugins.telegraf import TelegrafVscode
+from admin_api.collector.service import CollectorService, _to_row
 from admin_api.nodes.model import Node
 from metranova.storage.clickhouse import Clickhouse
 
@@ -39,9 +43,16 @@ class MembershipStorage:
 
     def __init__(self):
         self.client = MembershipClient()
+        self.ensure_calls = 0
+
+    async def ensure_resource_configuration_table(self):
+        pass
+
+    async def ensure_nodes_table(self):
+        pass
 
     async def ensure_resource_configuration_memberships_table(self):
-        pass
+        self.ensure_calls += 1
 
     def _qualified_table_name(self, table_name):
         return f"`metranova`.`{table_name}`"
@@ -64,7 +75,8 @@ def _config(**changes):
     return ResourceConfiguration(**values)
 
 
-def test_membership_reads_legacy_selector_state_before_first_write():
+@pytest.mark.parametrize("source", [None, "inventory"])
+def test_membership_reads_legacy_selector_state_before_first_write(source):
     storage = MembershipStorage()
     service = MembershipService(storage)
     nodes = [
@@ -72,7 +84,7 @@ def test_membership_reads_legacy_selector_state_before_first_write():
         _node("two", "other.example", "192.0.2.2"),
     ]
 
-    devices = asyncio.run(service.device_ids(_config(), nodes))
+    devices = asyncio.run(service.device_ids(_config(source=source), nodes))
 
     assert devices == ["other.example", "router.example"]
 
@@ -124,6 +136,68 @@ def test_membership_managed_empty_config_selects_no_nodes():
     nodes = [_node("one", "router.example", "192.0.2.1")]
 
     assert asyncio.run(service.selected_nodes(_config(node_selectors=[]), nodes)) == []
+    assert storage.ensure_calls == 0
+
+
+def test_membership_read_reports_missing_schema_without_initialization():
+    storage = MembershipStorage()
+    async def missing_schema(*args, **kwargs):
+        raise RuntimeError("missing membership table")
+    storage.client.query = missing_schema
+
+    with pytest.raises(RuntimeError, match="missing membership table"):
+        asyncio.run(MembershipService(storage).device_ids(_config(), []))
+    assert storage.ensure_calls == 0
+
+
+def test_last_membership_removal_publishes_empty_fragment(tmp_path, monkeypatch):
+    storage = MembershipStorage()
+    node = _node("one", "router.example", "192.0.2.1")
+    node.source = "inventory"
+    config = _config(source="inventory", node_selectors=[], collector_plugin="telegraf_vscode")
+    plugin = TelegrafVscode(config_dir=tmp_path, config_gid=os.getgid())
+    plugin.validate_config = AsyncMock(return_value=True)
+    service = object.__new__(CollectorService)
+    service.storage = storage
+    service.plugins = {"telegraf_vscode": plugin}
+    service.get_resource_configuration_by_id = AsyncMock(return_value=config)
+    monkeypatch.setattr(
+        "admin_api.collector.service.NodeService",
+        lambda _: SimpleNamespace(get_nodes=AsyncMock(return_value=[node])),
+    )
+
+    asyncio.run(service.add_resource_config_device(config.id, node.name))
+    assert asyncio.run(service.apply_configuration(config.id)).published
+    target = tmp_path / f"{config.id}.conf"
+    assert "192.0.2.1" in target.read_text()
+
+    asyncio.run(service.remove_resource_config_device(config.id, node.name))
+    assert asyncio.run(service.plan_configuration(config.id)).is_changed
+    assert asyncio.run(service.apply_configuration(config.id)).published
+    assert target.read_text() == ""
+    assert not asyncio.run(service.apply_configuration(config.id)).published
+
+
+def test_new_owned_config_without_selectors_starts_empty_and_adds_only_requested_node():
+    storage = MembershipStorage()
+    service = MembershipService(storage)
+    nodes = [
+        _node("one", "first.example", "192.0.2.1"),
+        _node("two", "second.example", "192.0.2.2"),
+    ]
+    config = _config(source="inventory", node_selectors=[])
+
+    assert asyncio.run(service.device_ids(config, nodes)) == []
+    assert asyncio.run(service.selected_nodes(config, nodes)) == []
+    asyncio.run(service.add(config, nodes, "first.example"))
+    assert asyncio.run(service.device_ids(config, nodes)) == ["first.example"]
+    assert storage.client.events == [("resource-a", "first.example", True)]
+
+
+def test_unowned_config_without_selectors_still_selects_legacy_nodes():
+    service = MembershipService(MembershipStorage())
+    nodes = [_node("one", "first.example", "192.0.2.1")]
+    assert asyncio.run(service.device_ids(_config(node_selectors=[]), nodes)) == ["first.example"]
 
 
 class FakeStorage:
@@ -132,6 +206,50 @@ class FakeStorage:
 
     def close(self):
         pass
+
+
+@pytest.mark.parametrize("missing_membership_table", [False, True])
+def test_preview_routes_only_read_provisioned_schema(monkeypatch, missing_membership_table):
+    node = _node("one", "router.example", "192.0.2.1")
+    config = _config()
+    storage = MembershipStorage()
+    storage.close = lambda: None
+    storage.ensure_resource_configuration_table = AsyncMock()
+    storage.ensure_nodes_table = AsyncMock()
+    storage.ensure_resource_configuration_memberships_table = AsyncMock()
+    queries = []
+
+    async def query(sql, parameters=None):
+        queries.append(sql)
+        if "`resource_configuration_memberships`" in sql:
+            if missing_membership_table:
+                raise RuntimeError("missing membership table")
+            rows = []
+        elif "`resource_configuration`" in sql:
+            rows = [_to_row(config)]
+        elif "`nodes`" in sql:
+            rows = [node.model_dump()]
+        else:
+            raise AssertionError(f"Unexpected query: {sql}")
+        return SimpleNamespace(named_results=lambda: iter(rows))
+
+    storage.client.query = query
+
+    async def fake_create(cls):
+        return storage
+
+    monkeypatch.setattr("admin_api.context.Clickhouse.create", classmethod(fake_create))
+    with TestClient(app) as client:
+        assert client.get("/nodes/").status_code == 200
+        response = client.get("/resource-configs/resource-a")
+
+    assert response.status_code == (400 if missing_membership_table else 200)
+    if not missing_membership_table:
+        assert response.json() == {"devices": ["router.example"]}
+    assert all(sql.startswith("SELECT ") for sql in queries)
+    storage.ensure_resource_configuration_table.assert_not_awaited()
+    storage.ensure_nodes_table.assert_not_awaited()
+    storage.ensure_resource_configuration_memberships_table.assert_not_awaited()
 
 
 class FakeMembershipCollectorService:

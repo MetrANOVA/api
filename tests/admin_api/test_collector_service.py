@@ -166,6 +166,28 @@ def test_from_row_accepts_positional_tuples():
     assert restored == _config()
 
 
+def test_collector_reads_do_not_initialize_schema():
+    config = _config()
+    storage = DummyStorage(query_results=[[_stored_row(config)], [_stored_row(config)]])
+    service = _service(storage)
+
+    assert asyncio.run(service.get_resource_configuration_by_id(config.id)) == config
+    assert asyncio.run(service.get_collector_configurations()) == [config]
+    assert storage.ensure_calls == 0
+    assert storage.client.command_calls == []
+
+
+def test_collector_read_reports_missing_schema_without_initialization():
+    storage = DummyStorage()
+    async def missing_schema(*args, **kwargs):
+        raise RuntimeError("missing resource configuration table")
+    storage.client.query = missing_schema
+
+    with pytest.raises(RuntimeError, match="missing resource configuration table"):
+        asyncio.run(_service(storage).get_resource_configuration_by_id("sample"))
+    assert storage.ensure_calls == 0
+
+
 def test_to_row_orders_field_mappings_deterministically():
     row = _to_row(_config())
 

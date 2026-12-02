@@ -1,4 +1,5 @@
 import asyncio
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from pydantic import ValidationError
 
 from admin_api.collector.model import FieldConfig, ResourceConfiguration, Selector
 from admin_api.collector.plugins.telegraf import (
-    TelegrafError, TelegrafKube, TelegrafValidator,
+    TelegrafError, TelegrafKube, TelegrafValidator, TelegrafVscode,
 )
 from admin_api.collector.service import CollectorService
 from admin_api.nodes.model import Node
@@ -62,7 +63,12 @@ def flow(monkeypatch):
         "admin_api.collector.service.MembershipService.has_history",
         AsyncMock(return_value=False),
     )
-    service.storage = SimpleNamespace(client=object())
+    service.storage = SimpleNamespace(
+        client=object(),
+        ensure_resource_configuration_table=AsyncMock(),
+        ensure_nodes_table=AsyncMock(),
+        ensure_resource_configuration_memberships_table=AsyncMock(),
+    )
     return service, plugin, core, apps, cm, config, node
 
 
@@ -85,6 +91,79 @@ def test_preview_has_no_publication_or_sensitive_output(flow):
     assert plan.rendered_config is None
     core.patch_namespaced_config_map.assert_not_called()
     apps.patch_namespaced_deployment.assert_not_called()
+    service.storage.ensure_resource_configuration_table.assert_not_awaited()
+    service.storage.ensure_nodes_table.assert_not_awaited()
+    service.storage.ensure_resource_configuration_memberships_table.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", ["local", "kube"])
+def test_preview_validates_same_fragments_as_apply(flow, tmp_path, backend):
+    service, kube, core, apps, cm, config, _ = flow
+    if backend == "local":
+        plugin = TelegrafVscode(config_dir=tmp_path, config_gid=os.getgid())
+        config.collector_plugin = "telegraf_vscode"
+        service.plugins = {"telegraf_vscode": plugin}
+        (tmp_path / "other.conf").write_text("invalid fragment")
+        (tmp_path / "sample.conf").write_text("old candidate")
+    else:
+        plugin = kube
+        cm.data = {"other.conf": "invalid fragment", "sample.conf": "old candidate"}
+    plugin.validate_config = AsyncMock(side_effect=lambda text: "invalid fragment" not in text)
+
+    with pytest.raises(ValueError, match="validation failed"):
+        asyncio.run(service.plan_configuration("sample"))
+    preview_input = plugin.validate_config.call_args.args[0]
+    with pytest.raises(TelegrafError, match="validation failed"):
+        asyncio.run(service.apply_configuration("sample"))
+    assert plugin.validate_config.call_args.args[0] == preview_input
+    assert "invalid fragment" in preview_input
+    assert "old candidate" not in preview_input
+    core.patch_namespaced_config_map.assert_not_called()
+    apps.patch_namespaced_deployment.assert_not_called()
+
+
+def test_owned_empty_membership_publishes_no_snmp_inputs(flow, monkeypatch):
+    service, _, _, _, cm, config, _ = flow
+    config.node_selectors = []
+    monkeypatch.setattr(
+        "admin_api.collector.service.MembershipService.selected_nodes",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        "admin_api.collector.service.MembershipService.has_history",
+        AsyncMock(return_value=True),
+    )
+    cm.data["sample.conf"] = "[[inputs.snmp]]\nagents = ['old-device']\n"
+
+    plan = asyncio.run(service.plan_configuration("sample"))
+    result = asyncio.run(service.apply_configuration("sample"))
+
+    assert plan.is_valid and plan.is_changed
+    assert result.published and result.reloaded
+    assert cm.data["sample.conf"] == ""
+
+
+def test_owned_empty_legacy_selection_still_fails(flow, monkeypatch):
+    service, _, core, _, _, _, _ = flow
+    monkeypatch.setattr(
+        "admin_api.collector.service.MembershipService.selected_nodes",
+        AsyncMock(return_value=[]),
+    )
+    with pytest.raises(ValueError, match="nonempty"):
+        asyncio.run(service.apply_configuration("sample"))
+    core.patch_namespaced_config_map.assert_not_called()
+
+
+def test_unowned_empty_selection_without_membership_history_fails(flow, monkeypatch):
+    service, _, core, _, _, config, _ = flow
+    config.source = None
+    monkeypatch.setattr(
+        "admin_api.collector.service.MembershipService.selected_nodes",
+        AsyncMock(return_value=[]),
+    )
+    with pytest.raises(ValueError, match="nonempty node selection"):
+        asyncio.run(service.apply_configuration("sample"))
+    core.patch_namespaced_config_map.assert_not_called()
 
 
 def test_validation_failure_preserves_current_config(flow):
