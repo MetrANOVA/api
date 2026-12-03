@@ -13,7 +13,7 @@ before applying and grant the API ServiceAccount get/patch on that ConfigMap
 and patch on `<release>-telegraf`. Configuration files are keyed by collector
 ID, not resource type, so multiple collectors cannot overwrite one another.
 The deployment base config owns outputs; generated files contain inputs only.
-Supply `TELEGRAF_BINARY_PATH`, `TELEGRAF_VERSION` (exact deployed version),
+Supply `METRANOVA_TELEGRAF_BINARY`, `TELEGRAF_VERSION` (exact deployed version),
 `TELEGRAF_BASE_CONFIG_PATH` (the deployment base TOML), and optionally
 `TELEGRAF_VALIDATION_TIMEOUT_SECONDS` (positive integer, default 120) to the API.
 Missing settings/binary, version mismatch, and validation errors block
@@ -40,8 +40,9 @@ through selectors or active memberships, and cannot select unowned or
 differently owned nodes. Fresh tables include these fields. Write paths add
 missing ownership columns to existing collector configuration and node tables.
 Reads require the columns to be present; no destructive schema repair is
-performed. These ownership labels are not authorization. CDS synchronization
-and deployment/image wiring remain unfinished.
+performed. These ownership labels are not authorization. CDS discovery and reconciliation
+are performed by config-gen through API-owned endpoints; the API does not poll
+CDS.
 
 ## Resource-configuration device memberships
 
