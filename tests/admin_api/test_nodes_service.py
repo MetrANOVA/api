@@ -141,6 +141,8 @@ def test_get_nodes_returns_latest_per_node_id():
     query, _ = storage.client.query_calls[0]
     assert "LIMIT 1 BY node_id" in query
     assert "updated_at DESC" in query
+    assert storage.ensure_calls == 0
+    assert storage.client.command_calls == []
 
 
 def test_get_node_by_id_returns_model():
@@ -150,6 +152,18 @@ def test_get_node_by_id_returns_model():
     node = asyncio.run(service.get_node_by_id("0123456789abcdef0123456789abcdef"))
 
     assert node == _node()
+    assert storage.ensure_calls == 0
+
+
+def test_read_does_not_initialize_missing_schema():
+    storage = DummyStorage()
+    async def missing_schema(*args, **kwargs):
+        raise RuntimeError("missing nodes table")
+    storage.client.query = missing_schema
+
+    with pytest.raises(RuntimeError, match="missing nodes table"):
+        asyncio.run(NodeService(storage).get_nodes())
+    assert storage.ensure_calls == 0
 
 
 def test_get_node_by_id_reports_missing():

@@ -1,5 +1,7 @@
 version: "3.8"
 
+x-telegraf-version: &telegraf-version "1.40.2"
+
 services:
 
   # ---------------------------------------------------------------------------
@@ -129,7 +131,11 @@ services:
   # Telegraf
   # ---------------------------------------------------------------------------
   telegraf:
-    image: telegraf:latest
+    build:
+      context: .
+      dockerfile: Telegraf.Dockerfile
+      args:
+        TELEGRAF_VERSION: *telegraf-version
     container_name: telegraf
     command: ["--config", "/etc/telegraf/telegraf.conf", "--config-directory", "/etc/telegraf/telegraf.d", "--watch-config", "poll"]
     depends_on:
@@ -213,7 +219,11 @@ services:
   # Python 3.14 dev container
   # ---------------------------------------------------------------------------
   api:
-    image: mcr.microsoft.com/devcontainers/python:3-3.14-trixie
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        TELEGRAF_VERSION: *telegraf-version
     command: sleep infinity
     depends_on:
       clickhouse-init:
@@ -224,12 +234,16 @@ services:
         condition: service_healthy
     volumes:
       - ..:/app:cached
+      - ./telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
       - ./telegraf/telegraf.d:/etc/telegraf/telegraf.d
     environment:
       CLICKHOUSE_HOST: clickhouse
       CLICKHOUSE_PORT: "8123"
       CLICKHOUSE_DB: metranova
       KAFKA_BROKERS: kafka:9092
+      TELEGRAF_VERSION: *telegraf-version
+      TELEGRAF_BASE_CONFIG_PATH: /etc/telegraf/telegraf.conf
+      TELEGRAF_CONFIG_GID: "${TELEGRAF_CONFIG_GID:-auto}"
 
 volumes:
   clickhouse_data:

@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -32,6 +34,8 @@ class ResourceConfiguration(BaseModel):
         timeout: Per-poll timeout in seconds.
         field_mappings: Resource-type field name -> how to collect it.
         node_selectors: Nodes to collect from; empty means all of them.
+        source: The source of this configuration (e.g. 'cds').
+        source_id: Stable identifier from the source.
 
     Usage:
 
@@ -49,6 +53,8 @@ class ResourceConfiguration(BaseModel):
     timeout: int = 15
     field_mappings: dict[str, FieldConfig] = Field(default_factory=dict)
     node_selectors: list[Selector] = Field(default_factory=list)
+    source: str | None = None
+    source_id: str | None = None
 
 
 class ResourceConfigurationRequest(BaseModel):
@@ -61,6 +67,8 @@ class ResourceConfigurationRequest(BaseModel):
     timeout: int = Field(default=15, gt=0)
     field_mappings: dict[str, FieldConfig] = Field(default_factory=dict)
     node_selectors: list[Selector] = Field(default_factory=list)
+    source: str | None = Field(default=None, min_length=1)
+    source_id: str | None = Field(default=None, min_length=1)
 
 
 class ResourceConfigurationUpdate(BaseModel):
@@ -76,3 +84,45 @@ class ResourceConfigurationUpdate(BaseModel):
     timeout: int | None = Field(default=None, gt=0)
     field_mappings: dict[str, FieldConfig] | None = None
     node_selectors: list[Selector] | None = None
+    source: str | None = None
+    source_id: str | None = None
+
+
+class PlanResponse(BaseModel):
+    """The result of a configuration plan.
+
+    Indicates if the proposed change is valid and whether it differs from
+    the currently active configuration.
+    """
+
+    config_id: str
+    resource_type: str
+    is_valid: bool
+    is_changed: bool
+    rendered_config: str | None = None
+    error: str | None = None
+
+
+class ApplyResponse(BaseModel):
+    """The result of a configuration apply.
+
+    Indicates if the configuration was successfully published and if the
+    collector was reloaded.
+    """
+
+    config_id: str
+    published: bool
+    reloaded: bool
+    error: str | None = None
+
+
+class DeviceValidationRequest(BaseModel):
+    device_id: str = Field(min_length=1)
+    timeout_seconds: int = Field(default=3, ge=1, le=15)
+
+
+class DeviceValidationResponse(BaseModel):
+    config_id: str
+    device_id: str
+    status: Literal["valid", "timeout", "poll_error", "no_metrics", "invalid_metrics"]
+    valid_rows: int = Field(ge=0)

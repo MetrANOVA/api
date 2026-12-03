@@ -157,6 +157,16 @@ class Clickhouse(StorageEngine):
             raise ValueError(f"Invalid column type: {field_type}")
         return value
 
+    def _column_type_for_nullability(self, field_type: str, nullable: bool) -> str:
+        value = self._validated_column_type(field_type)
+        is_nullable = value.lower().startswith("nullable(") and value.endswith(")")
+        if nullable and not is_nullable:
+            return f"Nullable({value})"
+        while not nullable and is_nullable:
+            value = value[value.find("(") + 1 : -1].strip()
+            is_nullable = value.lower().startswith("nullable(") and value.endswith(")")
+        return value
+
     def _canonicalize_column_type(self, field_type: str, valid_types: list[str]) -> str:
         value = self._validated_column_type(field_type)
         valid_lookup = {valid_type.lower(): valid_type for valid_type in valid_types}
@@ -457,18 +467,7 @@ class Clickhouse(StorageEngine):
     ):
         for field_name, field_type, nullable in fields:
             safe_field_name = self._quoted_identifier(field_name)
-            safe_field_type = self._validated_column_type(field_type)
-            is_nullable_type = safe_field_type.lower().startswith(
-                "nullable("
-            ) and safe_field_type.endswith(")")
-
-            if nullable and not is_nullable_type:
-                safe_field_type = f"Nullable({safe_field_type})"
-            elif not nullable and is_nullable_type:
-                # Keep the physical type aligned with the nullable flag.
-                safe_field_type = safe_field_type[
-                    safe_field_type.find("(") + 1 : -1
-                ].strip()
+            safe_field_type = self._column_type_for_nullability(field_type, nullable)
 
             query = (
                 f"ALTER TABLE {self._qualified_table_name(table_name)} "
@@ -527,7 +526,7 @@ class Clickhouse(StorageEngine):
         field_columns = []
         for f in fields:
             safe_field_name = self._quoted_identifier(f[0])
-            safe_field_type = self._validated_column_type(f[1])
+            safe_field_type = self._column_type_for_nullability(f[1], f[2])
             col = f"{safe_field_name} {safe_field_type}"
             if f[2] is False:
                 col += " NOT NULL"
@@ -1054,6 +1053,12 @@ class Clickhouse(StorageEngine):
                     # Some test doubles return non-EXISTS-shaped rows; avoid hard failure.
                     exists = True
         if exists:
+            on_cluster_clause = await self._get_on_cluster_clause(self.metadata_engine)
+            await self.client.command(f"""
+                ALTER TABLE {table_name}{on_cluster_clause}
+                ADD COLUMN IF NOT EXISTS source Nullable(String),
+                ADD COLUMN IF NOT EXISTS source_id Nullable(String)
+            """)
             return
 
         on_cluster_clause = await self._get_on_cluster_clause(self.metadata_engine)
@@ -1068,6 +1073,8 @@ class Clickhouse(StorageEngine):
                 slug String,
                 resource_type String,     -- definition slug this config collects for
                 collector_plugin String,  -- e.g., 'telegraf_vscode'
+                source Nullable(String),
+                source_id Nullable(String),
                 interval UInt32 DEFAULT 60,
                 timeout UInt32 DEFAULT 15,
 
@@ -1115,6 +1122,12 @@ class Clickhouse(StorageEngine):
                     # Some test doubles return non-EXISTS-shaped rows; avoid hard failure.
                     exists = True
         if exists:
+            on_cluster_clause = await self._get_on_cluster_clause(self.metadata_engine)
+            await self.client.command(f"""
+                ALTER TABLE {table_name}{on_cluster_clause}
+                ADD COLUMN IF NOT EXISTS source Nullable(String),
+                ADD COLUMN IF NOT EXISTS source_id Nullable(String)
+            """)
             return
 
         on_cluster_clause = await self._get_on_cluster_clause(self.metadata_engine)
@@ -1123,6 +1136,9 @@ class Clickhouse(StorageEngine):
             CREATE TABLE IF NOT EXISTS {table_name}{on_cluster_clause}
             (
                 node_id String,
+
+                source Nullable(String),
+                source_id Nullable(String),
 
                 host String,
                 port UInt16,
@@ -1136,6 +1152,24 @@ class Clickhouse(StorageEngine):
             )
             ENGINE = {self._validated_engine_name(self.metadata_engine)}()
             ORDER BY (node_id);
+        """)
+
+    async def ensure_resource_configuration_memberships_table(self):
+        if not await self.is_connected():
+            await self.connect()
+
+        table_name = self._qualified_table_name("resource_configuration_memberships")
+        on_cluster_clause = await self._get_on_cluster_clause(self.metadata_engine)
+        await self.client.command(f"""
+            CREATE TABLE IF NOT EXISTS {table_name}{on_cluster_clause}
+            (
+                resource_config_id String,
+                device_identity String,
+                active Bool,
+                updated_at DateTime64(9) DEFAULT now64(9)
+            )
+            ENGINE = {self._validated_engine_name(self.metadata_engine)}()
+            ORDER BY (resource_config_id, device_identity);
         """)
 
     async def restart_pipelines(self):

@@ -4,6 +4,8 @@ from fastapi import APIRouter, Request, HTTPException
 from admin_api.collector.model import (
     ResourceConfigurationRequest,
     ResourceConfigurationUpdate,
+    DeviceValidationRequest,
+    DeviceValidationResponse,
 )
 from admin_api.collector.service import CollectorService
 
@@ -86,9 +88,8 @@ async def update_collector_resource_configuration(
 ):
     """Append a new version of a collector resource configuration.
 
-    Omitted (or null) fields keep their current value. This is a POST rather
-    than a PUT because it is not a pure write: the new version is re-rendered
-    into the collector's configuration afterwards.
+    Omitted (or null) fields keep their current value. Activation requires
+    a separate POST to the configuration's /apply endpoint.
     """
     try:
         metadata = CollectorService(req.app.state.se)
@@ -136,3 +137,64 @@ async def render_collector_resource_configuration(req: Request, config_id: str):
             status_code=400,
             detail=f"Error rendering collector resource configuration: {e}",
         )
+
+
+@router.get("/resource_configurations/{config_id}/preview")
+async def preview_collector_resource_configuration(req: Request, config_id: str):
+    """Preview the effect of applying a configuration (Plan)."""
+    try:
+        metadata = CollectorService(req.app.state.se)
+        return await metadata.plan_configuration(config_id)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Error previewing collector resource configuration: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Error previewing collector resource configuration: {e}",
+        )
+
+
+@router.post("/resource_configurations/{config_id}/apply")
+async def apply_collector_resource_configuration(req: Request, config_id: str):
+    """Validate and publish a configuration (Apply)."""
+    try:
+        metadata = CollectorService(req.app.state.se)
+        return await metadata.apply_configuration(config_id)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Error applying collector resource configuration: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Error applying collector resource configuration: {e}",
+        )
+
+
+@router.post(
+    "/resource_configurations/{config_id}/validate-device",
+    response_model=DeviceValidationResponse,
+)
+async def validate_collector_device(
+    req: Request, config_id: str, request: DeviceValidationRequest,
+):
+    """Opt-in SNMP poll of one owned candidate; no membership or publication writes.
+
+    Added for responsive CDS bootstrap. Unlike preview/apply, this returns a
+    data-quality result per device, checking mapped and non-nullable fields.
+    Raw metrics, community strings and process diagnostics are not returned;
+    only the submitted device identity is echoed. Existing preview/apply
+    semantics are unchanged.
+    """
+    try:
+        return await CollectorService(req.app.state.se).validate_device(
+            config_id, request.device_id, request.timeout_seconds,
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Collector or resource type not found.") from None
+    except ValueError:
+        logger.exception("Collector device validation could not complete.")
+        raise HTTPException(status_code=400, detail="Collector device validation could not complete.") from None
+    except Exception:
+        logger.exception("Collector device validation failed.")
+        raise HTTPException(status_code=500, detail="Collector device validation failed.") from None

@@ -1,5 +1,83 @@
 # MetrANOVA API
 
+## API-owned Telegraf configuration (development)
+
+Collector create/update requests store desired settings only. GET `/collector/resource_configurations/{id}/render`
+renders without publishing. GET `.../{id}/preview` validates and checks for
+changes without publication; its response does not include sensitive TOML.
+POST `.../{id}/apply` is the explicit activation request. Use the router's
+configured prefix/root path when constructing URLs.
+
+For `telegraf_kube`, provision `<release>-telegraf-resource-configurations`
+before applying and grant the API ServiceAccount get/patch on that ConfigMap
+and patch on `<release>-telegraf`. Configuration files are keyed by collector
+ID, not resource type, so multiple collectors cannot overwrite one another.
+The deployment base config owns outputs; generated files contain inputs only.
+Supply `METRANOVA_TELEGRAF_BINARY`, `TELEGRAF_VERSION` (exact deployed version),
+`TELEGRAF_BASE_CONFIG_PATH` (the deployment base TOML), and optionally
+`TELEGRAF_VALIDATION_TIMEOUT_SECONDS` (positive integer, default 120) to the API.
+Missing settings/binary, version mismatch, and validation errors block
+publication. Validation loads the base plus all candidate ConfigMap fragments
+in a private temporary file with the configured timeout and Telegraf test wait
+of zero. It does not establish ingestion. Telegraf `--test` still gathers from
+inputs even with zero test wait: applying requires authorization to contact
+selected devices. An unreachable device can therefore block this test.
+Outputs are loaded but not exercised by test mode. A connectivity-independent
+validation method is not implemented.
+
+Serialize apply requests with other configuration writers. Changed ConfigMap
+data is published only after validation; the API patches a configuration hash
+onto the Deployment, then records its acknowledgement in the ConfigMap.
+If activation acknowledgement fails, apply returns an error and a rerun
+retries activation even when the data already matches. A successful request
+means a restart was requested, not that rollout or ingestion was verified.
+Invalid output leaves the ConfigMap unchanged. No automatic ConfigMap creation
+or destructive schema repair is performed.
+
+Optional `source`/`source_id` fields identify owned node/collector
+records. Owned collectors require explicit nonempty node selection, either
+through selectors or active memberships, and cannot select unowned or
+differently owned nodes. Fresh tables include these fields. Write paths add
+missing ownership columns to existing collector configuration and node tables.
+Reads require the columns to be present; no destructive schema repair is
+performed. These ownership labels are not authorization. CDS discovery and reconciliation
+are performed by config-gen through API-owned endpoints; the API does not poll
+CDS.
+
+## Resource-configuration device memberships
+
+The admin API exposes:
+
+- `GET /resource-configs/{resource_id}` -> `{"devices": ["hostname-or-IP", ...]}`
+- `POST /resource-configs/{resource_id}/devices/{device_id}` with `{}` to add
+- `DELETE /resource-configs/{resource_id}/devices/{device_id}` to remove
+
+Device identities prefer the normalized node name and fall back to canonical
+management IP. Adds require exactly one matching node and are idempotent;
+removes are idempotent and can clear stale identities. The API stores
+append-only active/tombstone records in
+`resource_configuration_memberships`. A resource configuration with membership
+history is rendered from its active memberships, including the empty set.
+Before the first membership write, selector-based legacy devices are copied
+into membership state so the first add/remove does not unexpectedly discard
+other previously selected devices. Configurations without membership history
+retain their existing `node_selectors` behavior.
+
+Membership rows are created on demand by the API and are also included in the
+development ClickHouse initialization SQL. No transaction or concurrent-writer
+guarantee is provided. These routes have the same trusted-network deployment
+boundary as the existing admin API; this code does not add authentication, and
+the deployed ingress/network policy has not been verified.
+
+Node, collector configuration, and membership reads require their tables and
+ownership columns to exist. Reads do not create or migrate schema; provision
+or upgrade it before using preview. Write paths retain on-demand schema setup.
+
+Offline validation: `CLICKHOUSE_DB=metranova uv run --python 3.14 pytest -q`.
+Existing storage fixtures assume that database name; all storage and Kubernetes
+operations in these tests use doubles, not live infrastructure. Validator tests
+stub the executable; a real deployment-matching Telegraf check is still required.
+
 ## Cloning
 
 This repo uses submodules. When cloining please remember to use the recurse-submodules flag.

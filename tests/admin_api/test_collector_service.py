@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -65,6 +66,9 @@ class DummyStorage:
     async def ensure_nodes_table(self):
         pass
 
+    async def ensure_resource_configuration_memberships_table(self):
+        pass
+
     def _qualified_table_name(self, table_name: str) -> str:
         return f"`{self.database}`.`{table_name}`"
 
@@ -127,6 +131,8 @@ def _request(**overrides) -> ResourceConfigurationRequest:
         name="example telegraf",
         resource_type="interface",
         collector_plugin="telegraf_vscode",
+        source="test",
+        source_id="test_id",
     )
     defaults.update(overrides)
     return ResourceConfigurationRequest(**defaults)
@@ -137,6 +143,59 @@ def _stored_row(config: ResourceConfiguration) -> dict:
     row = _to_row(config)
     row["updated_at"] = "2026-08-11 00:00:00"
     return row
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_validate_device_requires_matching_ownership_and_never_writes(monkeypatch, owned):
+    from admin_api.collector.plugins.telegraf import TelegrafVscode
+    from admin_api.nodes.model import Node
+    from admin_api.nodes.service import NodeService
+
+    definition = {"data_fields": [
+        {"field_name": "usage", "field_type": "UInt64", "nullable": True},
+        {"field_name": "node", "field_type": "String", "nullable": False},
+    ]}
+    storage = DummyStorage(definition=definition)
+    plugin = TelegrafVscode()
+    plugin.validator.probe_device = AsyncMock(return_value=("valid", 1))
+    service = _service(storage, plugin)
+    service.get_resource_configuration_by_id = AsyncMock(return_value=_config(
+        source="fixture", field_mappings={"usage": FieldConfig(oid="1.2.3.0")},
+    ))
+    node = Node(
+        node_id="one", name="router.example", host="192.0.2.1", port=161,
+        community="secret", make="Example", model="Router",
+        source="fixture" if owned else "another-source",
+    )
+    monkeypatch.setattr(NodeService, "get_nodes", AsyncMock(return_value=[node]))
+    if owned:
+        result = asyncio.run(service.validate_device("example_telegraf", "ROUTER.EXAMPLE."))
+        assert result.status == "valid"
+        assert result.device_id == "router.example"
+        assert plugin.validator.probe_device.call_args.args[2] == {"usage": "UInt64", "node": "String"}
+        assert "secret" not in result.model_dump_json()
+    else:
+        with pytest.raises(ValueError, match="ownership"):
+            asyncio.run(service.validate_device("example_telegraf", "router.example"))
+        plugin.validator.probe_device.assert_not_awaited()
+    assert storage.client.insert_calls == []
+    assert storage.client.command_calls == []
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_validate_device_refuses_missing_or_ambiguous_inventory(monkeypatch, count):
+    from admin_api.collector.plugins.telegraf import TelegrafVscode
+    from admin_api.nodes.service import NodeService
+
+    plugin = TelegrafVscode()
+    plugin.validator.probe_device = AsyncMock()
+    service = _service(DummyStorage(), plugin)
+    service.get_resource_configuration_by_id = AsyncMock(return_value=_config(source="fixture"))
+    nodes = [SimpleNamespace(name="router.example")] * count
+    monkeypatch.setattr(NodeService, "get_nodes", AsyncMock(return_value=nodes))
+    with pytest.raises(ValueError, match="missing or ambiguous"):
+        asyncio.run(service.validate_device("example_telegraf", "router.example"))
+    plugin.validator.probe_device.assert_not_awaited()
 
 
 def test_to_row_from_row_round_trip_preserves_mappings_and_nulls():
@@ -159,6 +218,28 @@ def test_from_row_accepts_positional_tuples():
     restored = _from_row(positional)
 
     assert restored == _config()
+
+
+def test_collector_reads_do_not_initialize_schema():
+    config = _config()
+    storage = DummyStorage(query_results=[[_stored_row(config)], [_stored_row(config)]])
+    service = _service(storage)
+
+    assert asyncio.run(service.get_resource_configuration_by_id(config.id)) == config
+    assert asyncio.run(service.get_collector_configurations()) == [config]
+    assert storage.ensure_calls == 0
+    assert storage.client.command_calls == []
+
+
+def test_collector_read_reports_missing_schema_without_initialization():
+    storage = DummyStorage()
+    async def missing_schema(*args, **kwargs):
+        raise RuntimeError("missing resource configuration table")
+    storage.client.query = missing_schema
+
+    with pytest.raises(RuntimeError, match="missing resource configuration table"):
+        asyncio.run(_service(storage).get_resource_configuration_by_id("sample"))
+    assert storage.ensure_calls == 0
 
 
 def test_to_row_orders_field_mappings_deterministically():
@@ -373,7 +454,7 @@ def test_get_resource_configuration_by_id_reports_missing():
         asyncio.run(service.get_resource_configuration_by_id("nope"))
 
 
-def test_update_renders_the_new_snapshot():
+def test_update_stores_snapshot_without_activation():
     storage = DummyStorage(query_results=[[_stored_row(_config())]])
     plugin = DummyPlugin()
     service = _service(storage, plugin)
@@ -387,12 +468,11 @@ def test_update_renders_the_new_snapshot():
     )
 
     assert result.ref == "example_telegraf__v2"
-    # the render sees the merged v2, not the stored v1
-    assert [c.ref for c in plugin.rendered] == ["example_telegraf__v2"]
-    assert plugin.rendered[0].interval == 30
+    assert result.interval == 30
+    assert plugin.rendered == []
 
 
-def test_update_keeps_the_snapshot_when_rendering_fails():
+def test_update_does_not_invoke_failing_renderer():
     storage = DummyStorage(query_results=[[_stored_row(_config())]])
     service = _service(storage, DummyPlugin(error=OSError("read-only file system")))
 
@@ -402,8 +482,7 @@ def test_update_keeps_the_snapshot_when_rendering_fails():
         )
     )
 
-    # The insert is append-only and cannot be rolled back, so the version stands
-    # and the render failure is logged rather than raised.
+    # Activation is a separate explicit request.
     assert len(storage.client.insert_calls) == 1
     assert result.ref == "example_telegraf__v2"
 
@@ -465,6 +544,8 @@ def test_generate_configuration_rejects_unsafe_resource_type():
 def _node_row(**overrides) -> dict:
     row = dict(
         node_id="n1",
+        source="test-source",
+        source_id="test-id",
         host="10.0.0.1",
         port=161,
         community="public",
@@ -515,3 +596,22 @@ def test_generate_configuration_without_selectors_passes_every_node():
     )
 
     assert [n.host for n in plugin.rendered_nodes[0]] == ["10.0.0.1", "10.0.0.2"]
+
+
+def test_generate_configuration_uses_membership_after_config_is_managed():
+    storage = DummyStorage(query_results=[
+        [
+            _node_row(node_id="a", name="a.example", host="10.0.0.1"),
+            _node_row(node_id="b", name="b.example", host="10.0.0.2"),
+        ],
+        [
+            {"device_identity": "a.example", "active": True},
+            {"device_identity": "b.example", "active": False},
+        ],
+    ])
+    plugin = DummyPlugin()
+    service = _service(storage, plugin)
+
+    asyncio.run(service.generate_configuration(_config(node_selectors=[])))
+
+    assert [node.host for node in plugin.rendered_nodes[0]] == ["10.0.0.1"]
