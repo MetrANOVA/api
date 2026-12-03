@@ -2,6 +2,8 @@ import re
 import subprocess
 import asyncio
 import hashlib
+import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -24,6 +26,23 @@ class TelegrafError(ValueError):
     """Sanitized configuration validation or activation failure."""
 
 
+def _valid_probe_value(value: object, kind: str) -> bool:
+    if kind == "String":
+        return isinstance(value, str) and bool(value.strip())
+    if kind == "Bool":
+        return type(value) is bool
+    if re.fullmatch(r"U?Int(8|16|32|64|128|256)", kind):
+        if type(value) is not int:
+            return False
+        bits = int(re.search(r"\d+", kind)[0])
+        if kind.startswith("U"):
+            return 0 <= value < 2 ** bits
+        return -(2 ** (bits - 1)) <= value < 2 ** (bits - 1)
+    if kind in {"Float32", "Float64"}:
+        return type(value) in (int, float) and math.isfinite(value)
+    raise TelegrafError("Device probing does not support a required field type.")
+
+
 class TelegrafValidator:
     """Validates Telegraf configuration using the telegraf binary."""
 
@@ -36,6 +55,78 @@ class TelegrafValidator:
     async def validate(self, config_text: str) -> bool:
         """Load and test the deployment base configuration and candidate."""
         return await asyncio.to_thread(self._validate, config_text)
+
+    async def probe_device(
+        self, config: dict, resource_type: str, required: dict[str, str],
+        timeout: int,
+    ) -> tuple[str, int]:
+        return await asyncio.to_thread(
+            self._probe_device, config, resource_type, required, timeout,
+        )
+
+    def _probe_device(self, config, resource_type, required, timeout):
+        if not self.expected_version or not self.base_config_path:
+            raise TelegrafError("Telegraf version and deployment base config must be configured.")
+        for kind in required.values():
+            _valid_probe_value(None, kind)
+        try:
+            version = subprocess.run(
+                [self.binary_path, "--version"], capture_output=True, timeout=10, check=False,
+            )
+            if version.returncode or not re.search(
+                rf"\b{re.escape(self.expected_version)}\b",
+                version.stdout.decode("utf-8", errors="replace"),
+            ):
+                raise TelegrafError("Telegraf version does not match the deployment.")
+            # A probe must never load other collectors or send metrics to deployment outputs.
+            config["outputs"] = {"file": [{"files": ["stdout"], "data_format": "json"}]}
+            config["agent"].update({"interval": "1s", "flush_interval": "1s"})
+            with tempfile.TemporaryDirectory() as directory:
+                candidate = Path(directory) / "probe.conf"
+                candidate.write_text(tomli_w.dumps(config))
+                candidate.chmod(0o600)
+                try:
+                    result = subprocess.run(
+                        [self.binary_path, "--config", str(candidate), "--once"],
+                        capture_output=True, check=False,
+                        timeout=min(self.validation_timeout, timeout * 4 + 10),
+                    )
+                except subprocess.TimeoutExpired:
+                    return "timeout", 0
+        except OSError:
+            raise TelegrafError("Telegraf device probe could not start.") from None
+        errors = [
+            line for line in result.stderr.splitlines()
+            if re.search(rb"(^|\s)E!(\s|$)", line)
+        ]
+        if result.returncode or any(
+            b"[inputs.snmp]" not in line or b"Error in plugin: agent " not in line
+            for line in errors
+        ):
+            raise TelegrafError("Telegraf device probe could not execute its configuration.")
+        if errors:
+            return "poll_error", 0
+        rows = []
+        try:
+            for line in result.stdout.splitlines():
+                metric = json.loads(line)
+                if not isinstance(metric, dict):
+                    raise TelegrafError("Telegraf device probe returned malformed output.")
+                if metric.get("name") == resource_type:
+                    rows.append(metric)
+        except (ValueError, UnicodeDecodeError):
+            raise TelegrafError("Telegraf device probe returned malformed output.") from None
+        if not rows:
+            return "no_metrics", 0
+        valid = 0
+        for metric in rows:
+            tags, fields = metric.get("tags"), metric.get("fields")
+            if not isinstance(tags, dict) or not isinstance(fields, dict):
+                continue
+            values = {**tags, **fields}
+            if all(_valid_probe_value(values.get(name), kind) for name, kind in required.items()):
+                valid += 1
+        return ("valid", valid) if valid else ("invalid_metrics", 0)
 
     def _validate(self, config_text: str) -> bool:
         if not self.expected_version or not self.base_config_path:

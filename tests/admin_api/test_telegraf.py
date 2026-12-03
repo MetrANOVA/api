@@ -1,5 +1,10 @@
 import asyncio
 import os
+import json
+import subprocess
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,6 +18,81 @@ from admin_api.collector.plugins.telegraf import (
     TelegrafVscode,
 )
 from admin_api.nodes.model import Node
+
+
+@pytest.mark.parametrize(("scenario", "expected"), [
+    ("valid", ("valid", 1)),
+    ("empty", ("no_metrics", 0)),
+    ("missing", ("invalid_metrics", 0)),
+    ("negative", ("invalid_metrics", 0)),
+    ("partial-rows", ("valid", 1)),
+    ("wrong-measurement", ("no_metrics", 0)),
+    ("poll-error", ("poll_error", 0)),
+    ("timeout", ("timeout", 0)),
+])
+def test_device_probe_checks_data_without_publishing(monkeypatch, scenario, expected):
+    plugin = TelegrafVscode()
+    plugin.validator.expected_version = "1.40.2"
+    plugin.validator.base_config_path = "/deployment/base.conf"
+    config = plugin.generate_telegraf_config(_config(), [_node()])
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if "--version" in command:
+            return SimpleNamespace(returncode=0, stdout=b"Telegraf 1.40.2", stderr=b"")
+        candidate = Path(command[command.index("--config") + 1])
+        content = tomllib.loads(candidate.read_text())
+        assert content["outputs"] == {"file": [{"files": ["stdout"], "data_format": "json"}]}
+        assert set(content["inputs"]) == {"snmp"}
+        assert len(content["inputs"]["snmp"][0]["agents"]) == 1
+        assert candidate.stat().st_mode & 0o777 == 0o600
+        assert "--once" in command
+        if scenario == "timeout":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        fields = {"usage": 12}
+        if scenario == "missing":
+            fields = {}
+        if scenario == "negative":
+            fields["usage"] = -1
+        metric = {"name": "cpu", "fields": fields, "tags": {}}
+        if scenario == "wrong-measurement":
+            metric["name"] = "unrelated"
+        stdout = json.dumps(metric).encode()
+        if scenario == "partial-rows":
+            stdout = json.dumps({**metric, "fields": {}}).encode() + b"\n" + stdout
+        if scenario == "empty":
+            stdout = b""
+        if scenario == "malformed":
+            stdout = b"not-json"
+        return SimpleNamespace(
+            returncode=0, stdout=stdout,
+            stderr=b"E! [inputs.snmp] Error in plugin: agent udp://192.0.2.1:161: timeout" if scenario == "poll-error" else b"",
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert asyncio.run(plugin.validator.probe_device(config, "cpu", {"usage": "UInt64"}, 3)) == expected
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("stdout", "stderr", "returncode"), [
+    (b"not-json", b"", 0),
+    (b"", b"E! Could not load input plugin", 0),
+    (b"", b"", 1),
+])
+def test_device_probe_stops_on_infrastructure_errors(monkeypatch, stdout, stderr, returncode):
+    plugin = TelegrafVscode()
+    plugin.validator.expected_version = "1.40.2"
+    plugin.validator.base_config_path = "/deployment/base.conf"
+    def run(command, **kwargs):
+        if "--version" in command:
+            return SimpleNamespace(returncode=0, stdout=b"Telegraf 1.40.2", stderr=b"")
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(TelegrafError, match="device probe"):
+        asyncio.run(plugin.validator.probe_device(
+            plugin.generate_telegraf_config(_config(), [_node()]), "cpu", {"usage": "UInt64"}, 3,
+        ))
 
 
 class DummyCoreV1Api:

@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -142,6 +143,59 @@ def _stored_row(config: ResourceConfiguration) -> dict:
     row = _to_row(config)
     row["updated_at"] = "2026-08-11 00:00:00"
     return row
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_validate_device_requires_matching_ownership_and_never_writes(monkeypatch, owned):
+    from admin_api.collector.plugins.telegraf import TelegrafVscode
+    from admin_api.nodes.model import Node
+    from admin_api.nodes.service import NodeService
+
+    definition = {"data_fields": [
+        {"field_name": "usage", "field_type": "UInt64", "nullable": True},
+        {"field_name": "node", "field_type": "String", "nullable": False},
+    ]}
+    storage = DummyStorage(definition=definition)
+    plugin = TelegrafVscode()
+    plugin.validator.probe_device = AsyncMock(return_value=("valid", 1))
+    service = _service(storage, plugin)
+    service.get_resource_configuration_by_id = AsyncMock(return_value=_config(
+        source="fixture", field_mappings={"usage": FieldConfig(oid="1.2.3.0")},
+    ))
+    node = Node(
+        node_id="one", name="router.example", host="192.0.2.1", port=161,
+        community="secret", make="Example", model="Router",
+        source="fixture" if owned else "another-source",
+    )
+    monkeypatch.setattr(NodeService, "get_nodes", AsyncMock(return_value=[node]))
+    if owned:
+        result = asyncio.run(service.validate_device("example_telegraf", "ROUTER.EXAMPLE."))
+        assert result.status == "valid"
+        assert result.device_id == "router.example"
+        assert plugin.validator.probe_device.call_args.args[2] == {"usage": "UInt64", "node": "String"}
+        assert "secret" not in result.model_dump_json()
+    else:
+        with pytest.raises(ValueError, match="ownership"):
+            asyncio.run(service.validate_device("example_telegraf", "router.example"))
+        plugin.validator.probe_device.assert_not_awaited()
+    assert storage.client.insert_calls == []
+    assert storage.client.command_calls == []
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_validate_device_refuses_missing_or_ambiguous_inventory(monkeypatch, count):
+    from admin_api.collector.plugins.telegraf import TelegrafVscode
+    from admin_api.nodes.service import NodeService
+
+    plugin = TelegrafVscode()
+    plugin.validator.probe_device = AsyncMock()
+    service = _service(DummyStorage(), plugin)
+    service.get_resource_configuration_by_id = AsyncMock(return_value=_config(source="fixture"))
+    nodes = [SimpleNamespace(name="router.example")] * count
+    monkeypatch.setattr(NodeService, "get_nodes", AsyncMock(return_value=nodes))
+    with pytest.raises(ValueError, match="missing or ambiguous"):
+        asyncio.run(service.validate_device("example_telegraf", "router.example"))
+    plugin.validator.probe_device.assert_not_awaited()
 
 
 def test_to_row_from_row_round_trip_preserves_mappings_and_nulls():

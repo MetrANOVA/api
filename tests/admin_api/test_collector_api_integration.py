@@ -21,6 +21,12 @@ class FakeCollectorService:
     def __init__(self, storage):
         self.storage = storage
 
+    async def validate_device(self, config_id, device_id, timeout_seconds):
+        from admin_api.collector.model import DeviceValidationResponse
+        return DeviceValidationResponse(
+            config_id=config_id, device_id=device_id, status="no_metrics", valid_rows=0,
+        )
+
     async def update_resource_configuration(
         self, config_id, request, collector_plugin=None
     ):
@@ -75,6 +81,14 @@ def test_update_route_appends_a_version(api_client):
 
     config_id, _, collector_plugin = FakeCollectorService.calls[0]
     assert (config_id, collector_plugin) == ("example_telegraf", None)
+
+
+def test_device_validation_route_is_explicit_and_bounded(api_client):
+    url = "/collector/resource_configurations/example/validate-device"
+    response = api_client.post(url, json={"device_id": "router.example"})
+    assert response.status_code == 200
+    assert response.json()["status"] == "no_metrics"
+    assert api_client.post(url, json={"device_id": "router.example", "timeout_seconds": 100}).status_code == 422
 
 
 def test_update_route_reports_missing_configuration_as_404(api_client):

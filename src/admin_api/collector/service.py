@@ -1,11 +1,12 @@
 import logging
 import re
+import asyncio
 
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
 
 from admin_api.nodes.service import NodeService
-from admin_api.collector.membership import MembershipService
+from admin_api.collector.membership import MembershipService, normalize_device_identity, node_identity
 from admin_api.resource_type.router import (
     _existing_data_field_names,
     _existing_meta_field_names,
@@ -19,8 +20,9 @@ from .model import (
     ResourceConfigurationRequest,
     ResourceConfigurationUpdate,
     Selector,
+    DeviceValidationResponse,
 )
-from admin_api.collector.plugins.telegraf import TelegrafValidator
+from admin_api.collector.plugins.telegraf import TelegrafValidator, TelegrafPlugin
 
 if TYPE_CHECKING:
     from metranova.storage.clickhouse import Clickhouse
@@ -46,6 +48,7 @@ COLUMNS = [
 ]
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+_DEVICE_PROBES = asyncio.Semaphore(4)
 
 # Order snapshots by the numeric suffix of `ref`, not by `updated_at`: DateTime
 # has second granularity, so two versions written in the same second tie and the
@@ -432,6 +435,59 @@ class CollectorService:
             resource_type=config.resource_type,
             is_valid=True,
             is_changed=is_changed,
+        )
+
+    async def validate_device(
+        self, config_id: str, device_id: str, timeout_seconds: int = 3,
+    ) -> DeviceValidationResponse:
+        """Poll one owned candidate without writing membership or publishing inputs."""
+        config = await self.get_resource_configuration_by_id(config_id)
+        plugin = self.plugins.get(config.collector_plugin)
+        if not isinstance(plugin, TelegrafPlugin):
+            raise ValueError("Device validation requires a Telegraf collector.")
+        if not config.source:
+            raise ValueError("Device validation requires an owned collector.")
+        identity = normalize_device_identity(device_id)
+        nodes = await NodeService(self.storage).get_nodes()
+        matches = [node for node in nodes if node_identity(node) == identity]
+        if len(matches) != 1:
+            raise ValueError("Device identity is missing or ambiguous.")
+        node = matches[0]
+        if node.source != config.source:
+            raise ValueError("Device and collector ownership do not match.")
+        definition = await self.storage.find_resource_type_by_slug(config.resource_type)
+        if not definition:
+            raise LookupError("Collector resource type does not exist.")
+        fields = definition["data_fields"] if isinstance(definition, dict) else definition[5]
+        required = {}
+        for field in fields:
+            if isinstance(field, dict):
+                name, kind, nullable = field["field_name"], field["field_type"], field["nullable"]
+            else:
+                name, kind, nullable = field
+            if not nullable or name in config.field_mappings:
+                required[name] = kind
+        metadata = definition.get("meta_fields", []) if isinstance(definition, dict) else definition[4]
+        for field in metadata or []:
+            name, kind = (
+                (field["field_name"], field["field_type"]) if isinstance(field, dict) else field[:2]
+            )
+            if name in config.field_mappings:
+                required.setdefault(name, kind)
+        if set(config.field_mappings) - required.keys():
+            raise ValueError("Collector mappings contain undeclared fields.")
+        if not required or not config.field_mappings:
+            raise ValueError("Device validation requires declared fields and SNMP mappings.")
+        candidate = plugin.generate_telegraf_config(
+            config.model_copy(update={"timeout": min(config.timeout, timeout_seconds)}),
+            [node],
+        )
+        async with _DEVICE_PROBES:
+            status, rows = await plugin.validator.probe_device(
+                candidate, config.resource_type, required, min(config.timeout, timeout_seconds),
+            )
+        return DeviceValidationResponse(
+            config_id=config_id, device_id=identity, status=status, valid_rows=rows,
         )
 
     async def _check_owned_selection(

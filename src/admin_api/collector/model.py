@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -112,3 +114,15 @@ class ApplyResponse(BaseModel):
     published: bool
     reloaded: bool
     error: str | None = None
+
+
+class DeviceValidationRequest(BaseModel):
+    device_id: str = Field(min_length=1)
+    timeout_seconds: int = Field(default=3, ge=1, le=15)
+
+
+class DeviceValidationResponse(BaseModel):
+    config_id: str
+    device_id: str
+    status: Literal["valid", "timeout", "poll_error", "no_metrics", "invalid_metrics"]
+    valid_rows: int = Field(ge=0)
