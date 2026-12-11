@@ -13,7 +13,7 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir uv
 
-COPY pyproject.toml uv.lock README.md ./
+COPY pyproject.toml uv.lock README.md .python-version ./
 COPY packages ./packages
 COPY src ./src
 COPY bin ./bin

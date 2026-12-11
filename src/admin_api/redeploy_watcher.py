@@ -24,6 +24,7 @@ WATCHED_TABLES: dict[str, tuple[str, ...]] = {
         "default_value",
         "`order`",
     ),
+    "metadata_link": ("id", "ref", "match", "id_name", "ref_name", "updated_at"),
 }
 
 

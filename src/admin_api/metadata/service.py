@@ -460,3 +460,270 @@ class MetadataService:
             parameters={"db": "metranova", "table": f"meta_{slug}"},
         )
         return list(result.named_results())
+
+
+LINK_OPS = {"eq": "eq", "==": "eq", "in_prefix": "in_prefix", "in": "in_prefix"}
+DATA_TABLE_SYSTEM_COLUMNS = {
+    "collector_id",
+    "policy_level",
+    "policy_scope",
+    "policy_originator",
+    "insert_time",
+    "ext",
+}
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_WRAPPER_RE = re.compile(r"^(Nullable|LowCardinality)\((.*)\)$")
+_INT_RE = re.compile(r"^U?Int(8|16|32|64|128|256)$")
+
+
+def base_ch_type(ch_type: str) -> str:
+    """Strip Nullable(...) / LowCardinality(...) wrappers from a ClickHouse type."""
+    value = (ch_type or "").strip()
+    while True:
+        m = _WRAPPER_RE.fullmatch(value)
+        if not m:
+            return value
+        value = m.group(2).strip()
+
+
+def _is_string_like(base: str) -> bool:
+    return base in ("String", "reference") or base.startswith("FixedString(")
+
+
+def _is_int(base: str) -> bool:
+    return bool(_INT_RE.fullmatch(base))
+
+
+def eq_types_compatible(data_type: str, meta_type: str) -> bool:
+    a, b = base_ch_type(data_type), base_ch_type(meta_type)
+    if _is_string_like(a) and _is_string_like(b):
+        return True
+    if _is_int(a) and _is_int(b):
+        return True
+    return a == b
+
+
+def _field_tuple(field) -> tuple[str, str]:
+    if isinstance(field, dict):
+        return field.get("field_name"), field.get("field_type")
+    return field[0], field[1]
+
+
+def _strip_prefix(value: str, prefix: str) -> str:
+    value = (value or "").strip()
+    return value[len(prefix) :] if value.startswith(prefix) else value
+
+
+def _link_to_response(link: dict) -> dict:
+    out = {k: v for k, v in link.items()}
+    if isinstance(out.get("match"), str):
+        out["match"] = json.loads(out["match"])
+    return out
+
+
+class MetadataLinkService:
+    """Manage links between a metadata type (meta_<slug>) and a data type (data_<slug>)."""
+
+    def __init__(self, storage: "Clickhouse"):
+        self.storage = storage
+        self.metadata = MetadataService(storage)
+
+    async def _get_meta_type(self, meta_slug: str) -> dict:
+        meta_def = await self.metadata.get_metadata_type(meta_slug)
+        if meta_def is None or meta_def.get("type") != "metadata":
+            raise LookupError(f"Metadata type '{meta_slug}' not found.")
+        return meta_def
+
+    async def _get_data_type(self, data_slug: str) -> dict:
+        data_def = await self.storage.find_data_type_by_slug(data_slug)
+        if data_def is None or not data_def.get("data_fields"):
+            raise LookupError(f"Data type '{data_slug}' not found.")
+        return data_def
+
+    @staticmethod
+    def _validate_name(label: str, value: str) -> None:
+        if not isinstance(value, str) or not _IDENTIFIER_RE.fullmatch(value):
+            raise ValueError(f"Invalid {label} '{value}'.")
+        if value in DATA_TABLE_SYSTEM_COLUMNS:
+            raise ValueError(f"{label} '{value}' is a reserved column name.")
+
+    @staticmethod
+    def _normalize_match(match, data_types: dict, meta_types: dict) -> list[list[str]]:
+        if not match:
+            raise ValueError("match must contain at least one clause.")
+        clauses = []
+        for clause in match:
+            if not isinstance(clause, (list, tuple)) or len(clause) != 3:
+                raise ValueError(
+                    f"Invalid match clause {clause!r}: expected [data_field, op, meta_field]."
+                )
+            raw_data, raw_op, raw_meta = clause
+            op = LINK_OPS.get(str(raw_op).strip())
+            if op is None:
+                raise ValueError(
+                    f"Unsupported match operator '{raw_op}'. Use '==' (eq) or 'in' (in_prefix)."
+                )
+            data_field = _strip_prefix(str(raw_data), "data.")
+            meta_field = _strip_prefix(str(raw_meta), "meta.")
+            if data_field not in data_types:
+                raise ValueError(f"Data field '{data_field}' not found in data type.")
+            if meta_field not in meta_types:
+                raise ValueError(f"Meta field '{meta_field}' not found in metadata type.")
+
+            data_base = base_ch_type(data_types[data_field])
+            meta_base = base_ch_type(meta_types[meta_field])
+            if op == "eq":
+                if not eq_types_compatible(data_base, meta_base):
+                    raise ValueError(
+                        f"Incompatible types for '{data_field}' ({data_types[data_field]}) "
+                        f"== '{meta_field}' ({meta_types[meta_field]})."
+                    )
+            else:
+                if data_base not in ("IPv4", "IPv6", "String"):
+                    raise ValueError(
+                        f"Data field '{data_field}' must be IPv4, IPv6 or String for 'in'."
+                    )
+                meta_ok = _is_string_like(meta_base) or (
+                    meta_base.startswith("Array(")
+                    and meta_base.endswith(")")
+                    and base_ch_type(meta_base[len("Array(") : -1]) == "String"
+                )
+                if not meta_ok:
+                    raise ValueError(
+                        f"Meta field '{meta_field}' must be String or Array(String) for 'in'."
+                    )
+            clauses.append([data_field, op, meta_field])
+
+        if sum(1 for c in clauses if c[1] == "in_prefix") > 1:
+            raise ValueError("At most one 'in' (in_prefix) clause is allowed per link.")
+        return clauses
+
+    async def create_link(
+        self, meta_slug: str, data_type: str, match, id_name: str, ref_name: str
+    ) -> dict:
+        meta_def = await self._get_meta_type(meta_slug)
+        data_def = await self._get_data_type(data_type)
+
+        self._validate_name("id_name", id_name)
+        self._validate_name("ref_name", ref_name)
+        if id_name == ref_name:
+            raise ValueError("id_name and ref_name must differ.")
+
+        meta_types = {
+            name: ftype for name, ftype in map(_field_tuple, meta_def["meta_fields"])
+        }
+        meta_types["id"] = "String"
+
+        data_fields = list(data_def["data_fields"])
+        data_types = {name: ftype for name, ftype in map(_field_tuple, data_fields)}
+
+        clauses = self._normalize_match(match, data_types, meta_types)
+
+        table_columns = await self.storage.get_table_columns(f"data_{data_type}")
+        existing_columns = {**table_columns, **data_types}
+
+        other_links = await self.storage.find_metadata_links(data_slug=data_type)
+        other_link_columns = {l["ref_name"] for l in other_links} | {
+            l["id_name"] for l in other_links if l["id_column_created"]
+        }
+
+        if ref_name in other_link_columns or ref_name in {l["id_name"] for l in other_links}:
+            raise ValueError(
+                f"Column '{ref_name}' is already used by another link on '{data_type}'."
+            )
+        # An unowned Nullable(String) column is reusable: it is left over from a soft
+        # unlink or a partially failed link and has the exact type a link would add.
+        if (
+            ref_name in existing_columns
+            and existing_columns[ref_name].replace(" ", "") != "Nullable(String)"
+        ):
+            raise ValueError(f"Column '{ref_name}' already exists on data type '{data_type}'.")
+        if id_name in other_link_columns:
+            raise ValueError(
+                f"Column '{id_name}' is already populated by another link on '{data_type}'."
+            )
+
+        id_column_created = id_name not in existing_columns
+        if not id_column_created:
+            column_base = base_ch_type(existing_columns[id_name])
+            if not _is_string_like(column_base):
+                identifier = list(meta_def.get("identifier") or [])
+                if len(identifier) != 1 or base_ch_type(
+                    meta_types.get(identifier[0], "")
+                ) != column_base:
+                    raise ValueError(
+                        f"Existing column '{id_name}' ({existing_columns[id_name]}) is not "
+                        f"compatible with the id of metadata type '{meta_slug}'."
+                    )
+
+        link_columns = [id_name, ref_name] if id_column_created else [ref_name]
+        new_table_columns = [c for c in link_columns if c not in table_columns]
+        new_definition_fields = [
+            (c, "Nullable(String)", True) for c in link_columns if c not in data_types
+        ]
+
+        link_id = f"link_{data_type}__{ref_name}"
+        link = {
+            "id": link_id,
+            "ref": f"{link_id}__v1",
+            "meta_slug": meta_slug,
+            "data_slug": data_type,
+            "match": json.dumps(clauses),
+            "id_name": id_name,
+            "ref_name": ref_name,
+            "id_column_created": id_column_created,
+        }
+
+        await self.storage.add_data_columns(data_type, new_table_columns)
+        try:
+            if new_definition_fields:
+                await self.storage.write_data_definition_version(
+                    data_def, [*data_fields, *new_definition_fields]
+                )
+            await self.storage.insert_metadata_link(link)
+        except Exception:
+            # Best-effort rollback of columns added by this call. Even if the
+            # definition row was written, the dropped columns are simply unused.
+            try:
+                await self.storage.drop_data_columns(data_type, new_table_columns)
+            except Exception as rollback_error:
+                logger.error(
+                    "Failed to roll back columns %s on data_%s: %s",
+                    new_table_columns,
+                    data_type,
+                    rollback_error,
+                )
+            raise
+        return _link_to_response(link)
+
+    async def list_links(self, meta_slug: str) -> list[dict]:
+        await self._get_meta_type(meta_slug)
+        links = await self.storage.find_metadata_links(meta_slug=meta_slug)
+        return [_link_to_response(l) for l in links]
+
+    async def delete_link(
+        self, meta_slug: str, link_id: str, drop_columns: bool = False
+    ) -> dict:
+        links = await self.storage.find_metadata_links(
+            meta_slug=meta_slug, link_id=link_id
+        )
+        if not links:
+            raise LookupError(f"Link '{link_id}' not found for metadata type '{meta_slug}'.")
+        link = links[0]
+
+        # Delete the link row last so a failed DROP/definition rewrite can be retried.
+        dropped: list[str] = []
+        if drop_columns:
+            dropped = [link["ref_name"]]
+            if link["id_column_created"]:
+                dropped.append(link["id_name"])
+            await self.storage.drop_data_columns(link["data_slug"], dropped)
+            data_def = await self.storage.find_data_type_by_slug(link["data_slug"])
+            if data_def is not None:
+                remaining = [
+                    f for f in data_def["data_fields"] if _field_tuple(f)[0] not in dropped
+                ]
+                await self.storage.write_data_definition_version(data_def, remaining)
+
+        await self.storage.delete_metadata_link(link_id)
+        return {"id": link_id, "deleted": True, "dropped_columns": dropped}
