@@ -57,6 +57,7 @@ class Clickhouse(StorageEngine):
         await instance._ensure_definition_table()
         await instance.ensure_transformer_table()
         await instance.ensure_transformer_column_table()
+        await instance.ensure_metadata_link_table()
         return instance
 
     async def connect(self, database: str | None = None):
@@ -408,7 +409,8 @@ class Clickhouse(StorageEngine):
             return None
         try:
             result = await self.client.query(
-                f"SELECT * FROM {self.database}.definition WHERE slug = %s ORDER BY updated_at DESC LIMIT 1",
+                f"SELECT * FROM {self.database}.definition WHERE slug = %s "
+                "ORDER BY updated_at DESC, toUInt64OrZero(splitByString('__v', ref)[-1]) DESC LIMIT 1",
                 parameters=[slug],
             )
             if hasattr(result, "named_results"):
@@ -751,6 +753,148 @@ class Clickhouse(StorageEngine):
         except Exception as e:
             logger.exception(f"Error writing updated definition for slug '{slug}': {e}")
             return False, "Error persisting updated definition"
+
+    async def find_data_type_by_slug(self, slug: str) -> dict | None:
+        """Return the latest definition row for a data type, or None."""
+        result = await self.client.query(
+            f"SELECT * FROM {self._qualified_table_name('definition')}"
+            " WHERE slug = {slug:String} AND type = 'data' AND notEmpty(data_fields)"
+            # updated_at has second resolution; break ties on the ref version.
+            " ORDER BY updated_at DESC, toUInt64OrZero(splitByString('__v', ref)[-1]) DESC"
+            " LIMIT 1",
+            parameters={"slug": slug},
+        )
+        rows = list(result.named_results())
+        return rows[0] if rows else None
+
+    async def get_table_columns(self, table_name: str) -> dict[str, str]:
+        """Return {column_name: column_type} for a table via DESCRIBE."""
+        result = await self.client.query(
+            f"DESCRIBE TABLE {self._qualified_table_name(table_name)}"
+        )
+        return {row[0]: row[1] for row in getattr(result, "result_rows", None) or []}
+
+    async def add_data_columns(self, slug: str, column_names: list[str]) -> None:
+        """Add Nullable(String) columns to data_<slug> (ON CLUSTER when clustered)."""
+        if not column_names:
+            return
+        on_cluster_clause = await self._get_on_cluster_clause(self.data_engine)
+        clauses = ", ".join(
+            f"ADD COLUMN IF NOT EXISTS {self._quoted_identifier(name)} Nullable(String)"
+            for name in column_names
+        )
+        await self.client.command(
+            f"ALTER TABLE {self._qualified_table_name(f'data_{slug}')}"
+            f"{on_cluster_clause} {clauses}"
+        )
+
+    async def drop_data_columns(self, slug: str, column_names: list[str]) -> None:
+        """Drop columns from data_<slug> (ON CLUSTER when clustered)."""
+        if not column_names:
+            return
+        on_cluster_clause = await self._get_on_cluster_clause(self.data_engine)
+        clauses = ", ".join(
+            f"DROP COLUMN IF EXISTS {self._quoted_identifier(name)}"
+            for name in column_names
+        )
+        await self.client.command(
+            f"ALTER TABLE {self._qualified_table_name(f'data_{slug}')}"
+            f"{on_cluster_clause} {clauses}"
+        )
+
+    async def write_data_definition_version(self, current, data_fields) -> str:
+        """Insert a new 'data' definition version with the given data_fields.
+
+        Everything else (id, name, slug, meta_fields, identifier, ttl, engine_type,
+        is_replicated) is carried over from ``current``. Returns the new ref.
+        """
+        current_def = self._definition_to_dict(current)
+        new_ref = self._bump_ref_version(current_def["ref"], current_def["id"])
+        row = [
+            current_def["id"],
+            new_ref,
+            current_def["name"],
+            current_def["slug"],
+            "data",
+            [
+                self._normalize_meta_field_tuple(f)
+                for f in current_def.get("meta_fields") or []
+            ],
+            [self._normalize_data_field_tuple(f) for f in data_fields],
+            current_def.get("identifier") or [],
+            current_def.get("ttl") or "",
+            current_def["engine_type"],
+            current_def["is_replicated"],
+        ]
+        await self.client.insert(
+            database=self.database,
+            table="definition",
+            data=[row],
+            column_names=[
+                "id",
+                "ref",
+                "name",
+                "slug",
+                "type",
+                "meta_fields",
+                "data_fields",
+                "identifier",
+                "ttl",
+                "engine_type",
+                "is_replicated",
+            ],
+        )
+        return new_ref
+
+    _METADATA_LINK_COLUMNS = [
+        "id",
+        "ref",
+        "meta_slug",
+        "data_slug",
+        "match",
+        "id_name",
+        "ref_name",
+        "id_column_created",
+    ]
+
+    async def find_metadata_links(
+        self,
+        meta_slug: str | None = None,
+        data_slug: str | None = None,
+        link_id: str | None = None,
+    ) -> list[dict]:
+        conditions = []
+        parameters = {}
+        for column, value in (
+            ("meta_slug", meta_slug),
+            ("data_slug", data_slug),
+            ("id", link_id),
+        ):
+            if value is not None:
+                conditions.append(f"{column} = {{{column}:String}}")
+                parameters[column] = value
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        result = await self.client.query(
+            f"SELECT {', '.join(self._METADATA_LINK_COLUMNS)}, updated_at"
+            f" FROM {self._qualified_table_name('metadata_link')}{where}"
+            " ORDER BY data_slug, id, updated_at DESC LIMIT 1 BY id",
+            parameters=parameters,
+        )
+        return list(result.named_results())
+
+    async def insert_metadata_link(self, link: dict) -> None:
+        await self.client.insert(
+            database=self.database,
+            table="metadata_link",
+            data=[[link[c] for c in self._METADATA_LINK_COLUMNS]],
+            column_names=self._METADATA_LINK_COLUMNS,
+        )
+
+    async def delete_metadata_link(self, link_id: str) -> None:
+        await self.client.command(
+            f"DELETE FROM {self._qualified_table_name('metadata_link')} WHERE id = %s",
+            parameters=[link_id],
+        )
 
     def _normalize_data_field_tuple(self, field) -> tuple[str, str, bool]:
         if isinstance(field, dict):
@@ -1136,6 +1280,35 @@ class Clickhouse(StorageEngine):
             )
             ENGINE = {self._validated_engine_name(self.metadata_engine)}()
             ORDER BY (node_id);
+        """)
+
+    async def ensure_metadata_link_table(self):
+        if not await self.is_connected():
+            await self.connect()
+
+        table_name = self._qualified_table_name("metadata_link")
+
+        result = await self.client.query(f"EXISTS TABLE {table_name}")
+        if self._exists_result_to_bool(result):
+            return
+
+        on_cluster_clause = await self._get_on_cluster_clause(self.metadata_engine)
+
+        await self.client.command(f"""
+            CREATE TABLE IF NOT EXISTS {table_name}{on_cluster_clause}
+            (
+                id String,                -- link_<data_slug>__<ref_name>
+                ref String,               -- <id>__v<N>
+                meta_slug String,
+                data_slug String,
+                match String,             -- JSON: [["<data_field>", "eq"|"in_prefix", "<meta_field>"], ...]
+                id_name String,
+                ref_name String,
+                id_column_created Bool,   -- true if the link added id_name to the data table
+                updated_at DateTime DEFAULT now()
+            )
+            ENGINE = {self._validated_engine_name(self.metadata_engine)}()
+            ORDER BY (data_slug, id);
         """)
 
     async def restart_pipelines(self):

@@ -5,10 +5,15 @@ slug: short for metadata type, e.g. node, interface, temperature. Called "slug" 
 
 import logging
 
-from fastapi import APIRouter, Body, Request, HTTPException
+from fastapi import APIRouter, Body, Request, HTTPException, Query
 from metranova.storage.clickhouse import Clickhouse, MetadataField
 from pydantic import BaseModel
-from admin_api.metadata.service import MetadataService, build_metadata_id, slugify
+from admin_api.metadata.service import (
+    MetadataLinkService,
+    MetadataService,
+    build_metadata_id,
+    slugify,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["metadata resources"])
@@ -22,6 +27,13 @@ class CreateMetadataTypeReq(BaseModel):
 
 class UpdateMetadataTypeReq(BaseModel):
     fields: list[MetadataField]
+
+
+class CreateMetadataLinkReq(BaseModel):
+    data_type: str
+    match: list[list[str]]
+    id_name: str
+    ref_name: str
 
 
 @router.post("/")
@@ -150,6 +162,67 @@ async def create_metadata(slug: str, req: Request):
     except Exception as e:
         logger.exception(e)
         raise HTTPException(status_code=400, detail=str(e))
+
+
+# Link routes must be registered before the /{slug}/{mid} routes so that
+# "links" is not captured as a metadata record id.
+@router.post("/{slug}/links")
+async def create_metadata_link(slug: str, req: Request, body: CreateMetadataLinkReq):
+    """Link metadata type `slug` to a dynamic data type.
+
+    Adds Nullable(String) `ref_name` (and `id_name` unless it already exists) columns to
+    data_<data_type>; the pipeline populates them with the matched metadata ref/id.
+    `match` is a list of `[data_field, op, meta_field]` clauses (AND-ed); op is
+    `==` (eq) or `in` (data IP within meta CIDR, longest prefix wins).
+    """
+    try:
+        service = MetadataLinkService(req.app.state.se)
+        return await service.create_link(
+            slug, body.data_type, body.match, body.id_name, body.ref_name
+        )
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Error creating link for metadata type '{slug}': {e}")
+        raise HTTPException(
+            status_code=500, detail=f"Error creating link for metadata type '{slug}': {e}"
+        )
+
+
+@router.get("/{slug}/links")
+async def list_metadata_links(slug: str, req: Request):
+    """List links of metadata type `slug` to data types."""
+    try:
+        service = MetadataLinkService(req.app.state.se)
+        return await service.list_links(slug)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Error listing links for metadata type '{slug}': {e}")
+        raise HTTPException(
+            status_code=500, detail=f"Error listing links for metadata type '{slug}': {e}"
+        )
+
+
+@router.delete("/{slug}/links/{link_id}")
+async def delete_metadata_link(
+    slug: str, link_id: str, req: Request, drop_columns: bool = Query(False)
+):
+    """Remove a link. With `drop_columns=true` its data columns are dropped too."""
+    try:
+        service = MetadataLinkService(req.app.state.se)
+        return await service.delete_link(slug, link_id, drop_columns)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.exception(f"Error deleting link '{link_id}' for '{slug}': {e}")
+        raise HTTPException(
+            status_code=500, detail=f"Error deleting link '{link_id}' for '{slug}': {e}"
+        )
 
 
 @router.get("/{slug}/{mid}")

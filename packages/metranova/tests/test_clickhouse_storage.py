@@ -1084,3 +1084,111 @@ def test_update_resource_type_fails_when_slug_not_found(monkeypatch):
 
     assert success[0] is False
     assert "not found" in success[1].lower()
+
+
+def _clustered_storage():
+    storage = Clickhouse()
+    storage.client = DummyAsyncClient()
+
+    async def mock_get_cluster_info():
+        return {"mode": "clustered", "cluster_name": "cluster-a", "clusters": []}
+
+    storage.get_cluster_info = mock_get_cluster_info
+    storage.data_engine = "ReplicatedCoalescingMergeTree"
+    storage.metadata_engine = "ReplicatedMergeTree"
+    return storage
+
+
+def test_add_and_drop_data_columns_use_on_cluster(monkeypatch):
+    monkeypatch.setenv("CLICKHOUSE_SKIP_DB_CREATE", "true")
+    storage = _clustered_storage()
+
+    asyncio.run(storage.add_data_columns("flow", ["iface_id", "iface_ref"]))
+    asyncio.run(storage.drop_data_columns("flow", ["iface_ref"]))
+
+    add_query, drop_query = storage.client.command_calls
+    assert add_query == (
+        "ALTER TABLE `metranova`.`data_flow` ON CLUSTER 'cluster-a' "
+        "ADD COLUMN IF NOT EXISTS `iface_id` Nullable(String), "
+        "ADD COLUMN IF NOT EXISTS `iface_ref` Nullable(String)"
+    )
+    assert drop_query == (
+        "ALTER TABLE `metranova`.`data_flow` ON CLUSTER 'cluster-a' "
+        "DROP COLUMN IF EXISTS `iface_ref`"
+    )
+
+
+def test_add_data_columns_rejects_malicious_name(monkeypatch):
+    monkeypatch.setenv("CLICKHOUSE_SKIP_DB_CREATE", "true")
+    storage = Clickhouse()
+    storage.client = DummyAsyncClient()
+
+    with pytest.raises(ValueError):
+        asyncio.run(storage.add_data_columns("flow", ["x Nullable(String); DROP"]))
+    assert storage.client.command_calls == []
+
+
+def test_write_data_definition_version_bumps_ref_and_keeps_metadata(monkeypatch):
+    monkeypatch.setenv("CLICKHOUSE_SKIP_DB_CREATE", "true")
+    storage = Clickhouse()
+    storage.client = DummyAsyncClient()
+    current = {
+        "id": "def_flow",
+        "ref": "def_flow__v3",
+        "name": "Flow",
+        "slug": "flow",
+        "meta_fields": [{"field_name": "m", "field_type": "String", "nullable": True, "table": ""}],
+        "data_fields": [],
+        "identifier": ["router"],
+        "ttl": "30 DAY",
+        "engine_type": "CoalescingMergeTree",
+        "is_replicated": False,
+    }
+
+    new_ref = asyncio.run(
+        storage.write_data_definition_version(
+            current,
+            [
+                {"field_name": "router", "field_type": "String", "nullable": False},
+                ("iface_ref", "Nullable(String)", True),
+            ],
+        )
+    )
+
+    assert new_ref == "def_flow__v4"
+    call = storage.client.insert_calls[0]
+    row = dict(zip(call["column_names"], call["data"][0]))
+    assert row["type"] == "data"
+    assert row["ref"] == "def_flow__v4"
+    assert row["meta_fields"] == [("m", "String", True, "")]
+    assert row["data_fields"] == [
+        ("router", "String", False),
+        ("iface_ref", "Nullable(String)", True),
+    ]
+    assert row["identifier"] == ["router"]
+    assert row["ttl"] == "30 DAY"
+
+
+def test_ensure_metadata_link_table_creates_when_missing(monkeypatch):
+    monkeypatch.setenv("CLICKHOUSE_SKIP_DB_CREATE", "true")
+    storage = _clustered_storage()
+    storage.client.query_result = [[0]]
+
+    asyncio.run(storage.ensure_metadata_link_table())
+
+    assert len(storage.client.command_calls) == 1
+    query = storage.client.command_calls[0]
+    assert "CREATE TABLE IF NOT EXISTS `metranova`.`metadata_link` ON CLUSTER 'cluster-a'" in query
+    assert "ENGINE = ReplicatedMergeTree()" in query
+    assert "ORDER BY (data_slug, id)" in query
+
+
+def test_ensure_metadata_link_table_skips_when_exists(monkeypatch):
+    monkeypatch.setenv("CLICKHOUSE_SKIP_DB_CREATE", "true")
+    storage = Clickhouse()
+    storage.client = DummyAsyncClient()
+    storage.client.query_result = [[1]]
+
+    asyncio.run(storage.ensure_metadata_link_table())
+
+    assert storage.client.command_calls == []

@@ -28,6 +28,7 @@ class FakeStorage:
             "definition": (1, 111),
             "transformer": (1, 222),
             "transformer_column": (2, 333),
+            "metadata_link": (1, 444),
         }
 
     def _qualified_table_name(self, table_name: str) -> str:
